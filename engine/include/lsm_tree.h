@@ -1,0 +1,77 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+// ============================================================================
+// LSMTree — LSM-Tree 存储引擎的总控制器
+//
+// 【整体架构（回顾）】
+//   put/remove → MemTable（内存写缓冲）
+//                   ↓ 写满了
+//              冻结 → 刷盘 → SSTable（不可变）
+//                   ↓
+//              新 MemTable 接替写入
+//
+//   get → MemTable 查找 → 找不到 → 遍历 SSTable 列表（新→旧）→ 找到返回
+//
+// 【当前版本 (v1) 实现了什么】
+// - put / get / remove 基本操作
+// - MemTable 满了自动刷盘
+// - 多 SSTable 的层级查找
+//
+// 【v1 还没实现什么（留到后续版本）】
+// - Compaction（合并多个 SSTable，清理墓碑）
+// - WAL（Write-Ahead Log，崩溃恢复）
+// - Bloom Filter（加速 SSTable 查询）
+// - 范围查询（range scan）
+// ============================================================================
+
+namespace lsm {
+
+class MemTable;
+class SSTable;
+
+class LSMTree {
+public:
+    // data_dir: 存放 SSTable 文件的目录
+    // memtable_limit: 单个 MemTable 的内存上限（字节）
+    explicit LSMTree(const std::string& data_dir = "lsm_data",
+                     size_t memtable_limit = 4 * 1024 * 1024);
+    ~LSMTree();
+
+    // 禁止拷贝
+    LSMTree(const LSMTree&) = delete;
+    LSMTree& operator=(const LSMTree&) = delete;
+
+    // ---- 核心操作 ----
+    void put(const std::string& key, const std::string& value);
+    bool get(const std::string& key, std::string& value);
+    void remove(const std::string& key);
+
+    // ---- 管理 ----
+    // 强制将当前 MemTable 刷到磁盘（比如关闭数据库前）
+    void flush();
+
+    // 获取当前 SSTable 数量（用于调试/测试）
+    size_t sstable_count() const { return sstables_.size(); }
+
+private:
+    // 内部：将当前 MemTable 冻结并刷盘
+    void flush_memtable();
+
+    // 生成唯一的 SSTable 文件名
+    std::string next_sstable_path() const;
+
+    std::string data_dir_;
+    size_t memtable_limit_;
+    std::unique_ptr<MemTable> memtable_;          // 当前活跃的 MemTable
+
+    // SSTable 列表：按从新到旧排列（最新的在第 0 位）
+    std::vector<std::unique_ptr<SSTable>> sstables_;
+
+    int sstable_seq_;   // 自增序号，用来生成不重名文件
+};
+
+} // namespace lsm
