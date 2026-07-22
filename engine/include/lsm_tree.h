@@ -32,20 +32,24 @@ namespace lsm {
 
 class MemTable;
 class SSTable;
+class WAL;
 
 class LSMTree {
 public:
     // data_dir: 存放 SSTable 文件的目录
     // memtable_limit: 单个 MemTable 的内存上限（字节）
+
+    //初始化，如果没有指定则默认目录为lsm_data，memtable大小为4*1024*1024
     explicit LSMTree(const std::string& data_dir = "lsm_data",
                      size_t memtable_limit = 4 * 1024 * 1024);
     ~LSMTree();
 
-    // 禁止拷贝
+    // 禁止拷贝(固定语法记住即可，把=赋值和=复制功能全部删除)
     LSMTree(const LSMTree&) = delete;
     LSMTree& operator=(const LSMTree&) = delete;
 
     // ---- 核心操作 ----
+    //做接口给后续实现
     void put(const std::string& key, const std::string& value);
     bool get(const std::string& key, std::string& value);
     void remove(const std::string& key);
@@ -67,6 +71,7 @@ private:
     std::string data_dir_;
     size_t memtable_limit_;
     std::unique_ptr<MemTable> memtable_;          // 当前活跃的 MemTable
+    std::unique_ptr<WAL> wal_;                    // 预写日志（崩溃恢复）
 
     // SSTable 列表：按从新到旧排列（最新的在第 0 位）
     std::vector<std::unique_ptr<SSTable>> sstables_;

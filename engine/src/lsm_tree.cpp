@@ -2,6 +2,7 @@
 #include "lsm_tree.h"
 #include "memtable.h"
 #include "sstable.h"
+#include "wal.h"
 
 #include <algorithm>   // sort
 #include <cstdio>      // sprintf, sscanf
@@ -42,23 +43,27 @@ private:
 // 工具：扫描目录中已有的 SSTable 文件
 // ============================================================================
 static std::vector<std::string> find_sstable_files(const std::string& dir) {
-    std::vector<std::string> result;
+    std::vector<std::string> result;//提前声明result
 
 #ifdef _WIN32
     // Windows: 用 FindFirstFile / FindNextFile
-    std::string pattern = dir + "\\sstable_*.lsm";
+    std::string pattern = dir + "\\sstable_*.lsm";//构造搜索字符串，"路径"\\sstabel_*.lsm
     WIN32_FIND_DATAA fd;
-    HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+    HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);//使用pattern作为参数查找文件传入fd
     if (hFind == INVALID_HANDLE_VALUE) {
-        return result;  // 没有匹配的文件
+        return result;  // 若没有匹配的文件则返回空字符串
     }
+    //若有则把当前filename推入result
+    //并且重复找下一个匹配文件，最后关闭查找
     do {
         result.push_back(fd.cFileName);
     } while (FindNextFileA(hFind, &fd));
     FindClose(hFind);
+    //最后会得到result为一个包含所有sstable_*.lsm文件名的vector
 #else
-    // POSIX: 用 opendir / readdir
+    // 获取目录流
     DIR* dp = opendir(dir.c_str());
+    //若目录不存在则直接返回空result
     if (!dp) return result;
     struct dirent* entry;
     while ((entry = readdir(dp)) != nullptr) {
@@ -118,6 +123,36 @@ LSMTree::LSMTree(const std::string& data_dir, size_t memtable_limit)
     // 所以越新的文件越靠后。但我们的 get 是从前向后查（0 = 最新），
     // 所以需要反转。
     std::reverse(sstables_.begin(), sstables_.end());
+
+    // ---- WAL 崩溃恢复 ----
+    // WAL 文件路径：data_dir/wal.log
+    // 每次 flush 后会 close_and_clear()（删除 WAL 文件）
+    // 所以如果 WAL 文件存在 = 上次没有正常 flush = 需要恢复
+    wal_ = std::make_unique<WAL>();
+    std::string wal_path = data_dir_ + "/wal.log";
+    //这里的recover只是一个返回值，但实际上已经进行了重放操作并且把重放次数记录下来了
+    int recovered = WAL::replay(wal_path, [this](const std::string& key, const std::string& value) {
+        // 将 WAL 中的每条记录重放到 MemTable
+        // 注意：墓碑值（TOMBSTONE）也会被重放，恢复删除状态
+        memtable_->put(key, value);
+    });
+
+    if (recovered > 0) {
+        std::cout << "[LSMTree] WAL recovery: replayed " << recovered
+                  << " records into MemTable" << std::endl;
+
+        // 恢复后如果 MemTable 满了，立刻刷盘
+        if (memtable_->is_full()) {
+            flush_memtable();
+        }
+    } else if (recovered == -1) {
+        // WAL 文件不存在 → 正常情况（上次关闭时已 flush）
+    }
+
+    // 打开 WAL 准备接收新的写入
+    // 注意：即使 WAL 文件刚被 replay 过，open() 也会追加写入
+    // 这在 flush 之前没问题，因为 flush 会 close_and_clear()
+    wal_->open(wal_path);
 }
 
 LSMTree::~LSMTree() {
@@ -146,7 +181,7 @@ std::string LSMTree::next_sstable_path() const {
 // 内部：刷盘
 // ============================================================================
 void LSMTree::flush_memtable() {
-    // 仅当 MemTable 中有数据时才刷
+    // 若没有任何数据则不做操作直接返回
     if (memtable_->size() == 0) {
         return;
     }
@@ -156,10 +191,10 @@ void LSMTree::flush_memtable() {
     auto old_memtable = std::move(memtable_);
     memtable_ = std::make_unique<MemTable>(memtable_limit_);
 
-    // 2. 刷旧 MemTable 到 SSTable
+    // 2. 获取下一个memtable应该取的名字
     std::string path = next_sstable_path();
     ++sstable_seq_;
-
+    //把旧的memtable放入适配器做成sstable
     MemTableFlushAdapter adapter(*old_memtable);
     auto sstable = std::make_unique<SSTable>(
         SSTable::build(path, adapter)
@@ -168,13 +203,26 @@ void LSMTree::flush_memtable() {
     // 3. 新 SSTable 插入列表最前面（最新）
     sstables_.insert(sstables_.begin(), std::move(sstable));
 
-    // old_memtable 在此析构（unique_ptr 自动释放）
+    // flush之后要做的就是同步wal，把旧的wal同步，再创建新的wal
+
+    // 4. WAL 使命完成 — 旧 MemTable 数据已安全写入 SSTable
+    //    先同步到磁盘确保 WAL 在物理介质上，然后删除
+    wal_->sync();
+    wal_->close_and_clear();
+    // 立即重新打开 WAL，为新的 MemTable 做准备
+    //这里的操作是删除wal再重新创建，因为前面已经把wal sync保存了
+    std::string wal_path = data_dir_ + "/wal.log";
+    wal_->open(wal_path);
 }
 
 // ============================================================================
 // put
 // ============================================================================
 void LSMTree::put(const std::string& key, const std::string& value) {
+    // 【WAL 的核心】先写日志，再写内存
+    // 顺序不能反：如果先写 MemTable 再写 WAL，而写完 MemTable 后崩溃，
+    // WAL 里没这条记录 → 重启后数据丢失
+    wal_->append(key, value);
     memtable_->put(key, value);
 
     // 如果 MemTable 满了，触发刷盘
@@ -226,12 +274,10 @@ bool LSMTree::get(const std::string& key, std::string& value) {
 // remove
 // ============================================================================
 void LSMTree::remove(const std::string& key) {
-    // 删除 = 写入墓碑到 MemTable
-    memtable_->remove(key);
-
-    if (memtable_->is_full()) {
-        flush_memtable();
-    }
+    // 删除 = 写入墓碑
+    // 直接调用 put(key, TOMBSTONE)，这样 WAL 中也会记录墓碑
+    // → 崩溃恢复后删除状态不会丢失
+    put(key, TOMBSTONE);
 }
 
 // ============================================================================

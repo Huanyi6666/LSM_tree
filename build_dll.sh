@@ -15,6 +15,7 @@ g++ -shared -static -std=c++17 -Wall -Wextra -O2 -g \
     -I include \
     -DLSM_EXPORT \
     -o lsm_engine.dll \
+    src/wal.cpp \
     src/memtable.cpp \
     src/sstable.cpp \
     src/lsm_tree.cpp \

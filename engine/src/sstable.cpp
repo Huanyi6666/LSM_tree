@@ -16,9 +16,9 @@ namespace lsm {
 // 因为不同 CPU 的字节序可能不同（x86 是小端，网络是大端）。
 // 这里统一用小端序（least significant byte first）写入，读取时也按小端解码。
 // 另外 write(&int, 4) 在 int 不是 4 字节的平台上也会有麻烦。
-
+//这里指出一下实现逻辑：对一个值1234，无论是小端序还是大端序，其传入的val都是相同的
+//但是其在内存中的储存逻辑不同，前者1234后者4321，对进行位运算后可以保证统一小端序保存到内存中
 static void write_uint32(std::ofstream& out, uint32_t val) {
-    // 小端：低位字节在前
     uint8_t buf[4];
     buf[0] = val & 0xFF;
     buf[1] = (val >> 8) & 0xFF;
@@ -32,7 +32,7 @@ static uint32_t read_uint32(std::ifstream& in) {
     in.read(reinterpret_cast<char*>(buf), 4);
     return buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
 }
-
+//上下两个的区别就是前者int32后者int64
 static void write_uint64(std::ofstream& out, uint64_t val) {
     uint8_t buf[8];
     for (int i = 0; i < 8; ++i) {
@@ -54,6 +54,7 @@ static uint64_t read_uint64(std::ifstream& in) {
 // 【知识点】写入变长字符串 = 先写长度（4 字节），再写数据
 // 这是最常见最简单的二进制序列化格式（也叫 length-prefixed string）
 static void write_string(std::ofstream& out, const std::string& s) {
+    //通过计算字符串s的长度来放置s到out的内存中
     write_uint32(out, static_cast<uint32_t>(s.size()));
     out.write(s.data(), s.size());
 }
@@ -69,6 +70,7 @@ static std::string read_string(std::ifstream& in) {
 // Header 读写
 // ============================================================================
 void SSTable::write_header(std::ofstream& out, const SSTable::Header& hdr) {
+    //根据传参hdr写入header
     write_uint64(out, hdr.magic);
     write_uint32(out, hdr.version);
     write_uint32(out, hdr.entry_count);
@@ -93,6 +95,7 @@ SSTable::Header SSTable::read_header(std::ifstream& in) {
 void SSTable::write_entry(std::ofstream& out,
                           const std::string& key,
                           const std::string& value) {
+    //传入kv和指定处书写条目
     write_string(out, key);
     write_string(out, value);
 }
@@ -101,11 +104,13 @@ bool SSTable::read_entry(std::ifstream& in,
                          std::string& key,
                          std::string& value) {
     if (in.eof() || in.peek() == EOF) {
+        //若指针读到末尾
         return false;
     }
+    //反之说明读到了
     key   = read_string(in);
     value = read_string(in);
-    return !in.fail();
+    return !in.fail();//这里的返回不是单纯返回true是为了防止读取过程出现错误
 }
 
 // ============================================================================
@@ -117,16 +122,18 @@ SSTable::read_index(std::ifstream& in,
                     uint32_t entry_count,
                     uint32_t index_interval) {
     std::vector<IndexEntry> index;
-    // 计算索引条目数量
+    // 计算索引条目数量为条目数量
     uint32_t index_count = (entry_count + index_interval - 1) / index_interval;
-
+    //把指针指向索引位置
     in.seekg(index_start);
     for (uint32_t i = 0; i < index_count; ++i) {
+        //每经过一个索引就读一次索引对应的值与偏移量然后放入index
         IndexEntry ie;
         ie.key = read_string(in);
         ie.data_offset = read_uint64(in);
         index.push_back(std::move(ie));
     }
+    //最后返回一个包含所有索引值与偏移量的vector index
     return index;
 }
 
@@ -151,7 +158,6 @@ SSTable SSTable::build(const std::string& filepath,
     // 为什么要跳过 header 先不写？
     // → 因为 header 里需要 entry_count，但我们现在还不知道总共有多少条目。
     //    所以我们先跳过 32 字节，写完所有条目后再回来填 header。
-
     out.seekp(HEADER_SIZE);  // 跳过 header
 
     // 在内存中积累索引（稀疏索引：每 index_interval 条记录一个位置）
@@ -166,7 +172,7 @@ SSTable SSTable::build(const std::string& filepath,
             ie.data_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
             index.push_back(std::move(ie));
         }
-
+        //写入data
         write_entry(out, it.key(), it.value());
         it.next();
         ++count;
@@ -232,16 +238,9 @@ SSTable::SSTable(const std::string& filepath)
     index_interval_  = hdr.index_interval;
 
     // 计算 index 区域位置
-    // index 紧跟在 data 后面。我们需要计算 data 的大小。
-    // 但更简单的方法：在 build() 时我们没记录 index_start，
-    // 这里我们改一下策略：把 index_start 写到 header 的保留字段里。
+    // 用 reserved 的前 8 字节存储 index_offset。
 
-    // 算了，用更简单的方法：把 index_region_offset 写到 header 中
-    // 我稍微改一下 header 设计...
-    // 实际上，我们可以在构造函数中通过扫描来找到 index 区域。
-    // 但为了简单，让我重新设计：用 reserved 的前 8 字节存储 index_offset。
-
-    // 好，当前 reserved[0..7] 存了 index_offset（如果文件是新版格式的话）
+    // 当前 reserved[0..7] 存了 index_offset
     // 我们先尝试从 reserved 中读出：
     uint64_t idx_off = 0;
     std::memcpy(&idx_off, hdr.reserved, 8);
@@ -257,13 +256,13 @@ SSTable::SSTable(const std::string& filepath)
     index_ = read_index(file_, index_region_offset_,
                         entry_count_, index_interval_);
 }
-
+//析构定义
 SSTable::~SSTable() {
     if (file_.is_open()) {
         file_.close();
     }
 }
-
+//使得sstable可以被移动
 SSTable::SSTable(SSTable&& other) noexcept
     : filepath_(std::move(other.filepath_))
     , file_(std::move(other.file_))
