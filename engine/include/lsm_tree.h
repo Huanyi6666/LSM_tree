@@ -21,11 +21,14 @@
 // - MemTable 满了自动刷盘
 // - 多 SSTable 的层级查找
 //
-// 【v1 还没实现什么（留到后续版本）】
-// - Compaction（合并多个 SSTable，清理墓碑）
-// - WAL（Write-Ahead Log，崩溃恢复）
+// 【v1 实现了什么】
+// - put / get / remove 基本操作 + WAL 崩溃恢复
+// - Compaction：合并所有 SSTable，去重，清理墓碑
+//
+// 【后续版本计划】
 // - Bloom Filter（加速 SSTable 查询）
 // - 范围查询（range scan）
+// - 分层 Compaction（Leveled Compaction）
 // ============================================================================
 
 namespace lsm {
@@ -57,6 +60,10 @@ public:
     // ---- 管理 ----
     // 强制将当前 MemTable 刷到磁盘（比如关闭数据库前）
     void flush();
+
+    // 合并所有 SSTable 为一个，消除重复 key，清理墓碑
+    // 返回合并后的 SSTable 数量（0 或 1）
+    size_t compact();
 
     // 获取当前 SSTable 数量（用于调试/测试）
     size_t sstable_count() const { return sstables_.size(); }

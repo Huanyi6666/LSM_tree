@@ -40,6 +40,92 @@ private:
 };
 
 // ============================================================================
+// Compaction 合并迭代器 — K 路归并多个 SSTable 的有序条目
+//
+// 【归并逻辑】
+// 每个 SSTable 内部的 entry 已按 key 排序。合并迭代器维护 N 个
+// SSTable::Iterator，每轮找出全局最小的 key，取最新版本（索引最小
+// = 最新的 SSTable），跳过旧版本和墓碑。
+// ============================================================================
+class MergeIterator : public SSTable::MemTableIterator {
+public:
+    explicit MergeIterator(std::vector<SSTable::Iterator> iterators)
+        : iters_(std::move(iterators)), valid_(false)
+    {
+        advance();
+    }
+
+    bool valid() const override { return valid_; }
+    void next() override { advance(); }
+    std::string key() const override { return current_key_; }
+    std::string value() const override { return current_value_; }
+
+private:
+    void advance() {
+        while (true) {
+            // 第一步：在所有有效迭代器中找 key 最小的
+            int min_idx = -1;
+            std::string min_key;
+            //这里会迭代一轮，旨在找到第x个最小KV进行排序
+            //这里的i指代当前迭代器，size是迭代器/sstable数
+            for (size_t i = 0; i < iters_.size(); ++i) {
+                //若当前迭代器有效
+                if (iters_[i].valid()) {
+                    //则比较最小迭代器并复制
+                    if (min_idx == -1 || iters_[i].key() < min_key) {
+                        //显示转换
+                        min_idx = static_cast<int>(i);
+                        min_key = iters_[i].key();
+                    }
+                }
+            }
+
+            // 没有有效迭代器了 → 归并结束
+            if (min_idx == -1) {
+                valid_ = false;
+                return;
+            }
+
+            // 第二步：检查有没有更新（索引更小）的 SSTable 也包含这个 key
+            // SSTable 列表是从新到旧排列的，索引 0 是最新的
+            int newest_idx = min_idx;
+            for (int i = 0; i < min_idx; ++i) {
+                if (iters_[i].valid() && iters_[i].key() == min_key) {
+                    newest_idx = i;
+                    break;  // 找到了更新的版本
+                }
+            }
+
+            // 第三步：保存最新版本的值（在推进前）
+            std::string val = iters_[newest_idx].value();
+
+            // 第四步：推进所有拥有这个 key 的迭代器
+            for (auto& it : iters_) {
+                if (it.valid() && it.key() == min_key) {
+                    it.next();
+                }
+            }
+
+            // 第五步：跳过墓碑（全量 Compaction 可以安全丢弃墓碑）
+            // 因为所有层级的 SSTable 都参与合并，没有更老的数据需要遮盖
+            if (val == TOMBSTONE) {
+                continue;  // 回到 while 循环，找下一个 key
+            }
+
+            current_key_   = min_key;
+            current_value_ = val;
+            valid_ = true;
+            return;
+        }
+    }
+
+    std::vector<SSTable::Iterator> iters_;
+    std::string current_key_;
+    std::string current_value_;
+    bool valid_;
+};
+
+// ============================================================================
 // 工具：扫描目录中已有的 SSTable 文件
 // ============================================================================
 static std::vector<std::string> find_sstable_files(const std::string& dir) {
@@ -285,6 +371,73 @@ void LSMTree::remove(const std::string& key) {
 // ============================================================================
 void LSMTree::flush() {
     flush_memtable();
+}
+
+// ============================================================================
+// Compaction — 合并所有 SSTable
+//
+// 【算法概述】
+// 1. 先把 MemTable 刷盘（保证所有数据都在 SSTable 中）
+// 2. 用 MergeIterator 做 K 路归并
+// 3. 将归并结果写入新 SSTable
+// 4. 删除旧 SSTable，替换为新 SSTable
+//(目前没有做sstable分层，故compact会在flush后固定进行)
+// 【为什么 Compaction 是必要的】
+// 每次 flush 都产生一个新 SSTable。经过足够多次写入后，SSTable
+// 数量变得很大，get() 需要遍历很多文件才能找到 key → 读放大。
+// Compaction 把多个文件合并成一个 → 减少读放大。
+//
+// 【墓碑清理】
+// 全量 Compaction 覆盖所有 SSTable，没有"更老的数据"需要屏蔽，
+// 所以墓碑可以安全删除。
+// ============================================================================
+size_t LSMTree::compact() {
+    // 0. 先把 MemTable 里的最新数据刷盘
+    flush();
+
+    // 1. 边界情况：没有或只有一个 SSTable 时，合并没有意义
+    if (sstables_.size() <= 1) {
+        return sstables_.size();
+    }
+
+    // 2. 为每个 SSTable 创建迭代器
+    // 注意：sstables_ 是从新到旧排列的，MergeIterator 需要这个顺序
+    std::vector<SSTable::Iterator> iters;
+    iters.reserve(sstables_.size());
+    for (const auto& sst : sstables_) {
+        //找到每个sstable中最小的键值
+        iters.push_back(sst->begin());
+    }
+
+    // 3. K 路归并 → 写入新 SSTable
+    std::string compact_path = next_sstable_path();
+    ++sstable_seq_;
+
+    MergeIterator merge_iter(std::move(iters));
+
+    // 如果归并后没有有效数据（全是墓碑），不创建空文件
+    if (!merge_iter.valid()) {
+        // 清理旧文件并清空列表
+        for (auto& sst : sstables_) {
+            std::remove(sst->filepath().c_str());
+        }
+        sstables_.clear();
+        return 0;
+    }
+
+    // 构建合并后的 SSTable
+    auto compacted = std::make_unique<SSTable>(
+        SSTable::build(compact_path, merge_iter)
+    );
+
+    // 4. 删除旧 SSTable 文件并替换列表
+    for (auto& sst : sstables_) {
+        std::remove(sst->filepath().c_str());
+    }
+    sstables_.clear();
+    sstables_.push_back(std::move(compacted));
+
+    return sstables_.size();
 }
 
 } // namespace lsm

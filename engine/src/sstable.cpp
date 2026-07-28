@@ -337,12 +337,35 @@ bool SSTable::get(const std::string& key, std::string& value) const {
 struct SSTable::Iterator::Impl {
     std::ifstream file;
     uint32_t remaining;
+    std::string current_key;
+    std::string current_value;
+    bool valid_flag;
 
     Impl(const std::string& path, uint32_t count)
-        : remaining(count) {
+        : remaining(count), valid_flag(false) {
         file.open(path, std::ios::binary);
-        // 跳过 header
-        file.seekg(SSTable::HEADER_SIZE);
+        if (file.is_open()) {
+            // 跳过 header，定位到 Data Region 起点
+            file.seekg(SSTable::HEADER_SIZE);
+            // 预读第一条条目
+            advance();
+        }
+    }
+
+    // 读取下一条 key-value 到 current_key / current_value
+    void advance() {
+        if (remaining == 0 || !file.is_open() || file.eof() || file.peek() == EOF) {
+            valid_flag = false;
+            return;
+        }
+        current_key   = read_string(file);
+        current_value = read_string(file);
+        if (file.fail()) {
+            valid_flag = false;
+            return;
+        }
+        valid_flag = true;
+        --remaining;
     }
 };
 
@@ -350,29 +373,25 @@ SSTable::Iterator::Iterator() : impl_(nullptr) {}
 SSTable::Iterator::Iterator(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
+// PIMPL 析构和移动必须在 .cpp 中定义（Impl 在此才是完整类型）
+SSTable::Iterator::~Iterator() = default;
+SSTable::Iterator::Iterator(Iterator&&) noexcept = default;
+SSTable::Iterator& SSTable::Iterator::operator=(Iterator&&) noexcept = default;
+
 bool SSTable::Iterator::valid() const {
-    return impl_ && impl_->remaining > 0 && impl_->file.is_open() && !impl_->file.eof();
+    return impl_ && impl_->valid_flag;
 }
 
 void SSTable::Iterator::next() {
-    if (!impl_) return;
-    // 跳过当前条目
-    // 注意：这里我们需要先读到 key 和 value 再前进
-    // 但实际上 next() 应该在调用者已经消费了 key/value 之后再调用
-    // 所以这里只需要 --remaining（消费由 valid() + key() + value() 完成）
-    if (impl_->remaining > 0) {
-        --impl_->remaining;
-    }
+    if (impl_) impl_->advance();
 }
 
 std::string SSTable::Iterator::key() const {
-    // 暂不实现完整逻辑 — 迭代器在 v1 中主要用于 Compaction
-    // Compaction 真正需要时会重新审视这里的实现
-    return {};
+    return impl_ ? impl_->current_key : std::string{};
 }
 
 std::string SSTable::Iterator::value() const {
-    return {};
+    return impl_ ? impl_->current_value : std::string{};
 }
 
 SSTable::Iterator SSTable::begin() const {
