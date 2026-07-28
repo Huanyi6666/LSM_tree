@@ -343,6 +343,12 @@ bool LSMTree::get(const std::string& key, std::string& value) {
 
     // 第二步：从新到旧查 SSTable
     for (const auto& sst : sstables_) {
+        // ★ Bloom Filter 快速过滤：跳过"确定不包含此 key"的 SSTable
+        // 省去文件 I/O + 索引二分查找
+        if (!sst->maybe_contains(key)) {
+            continue;
+        }
+
         std::string val;
         if (sst->get(key, val)) {
             if (val == TOMBSTONE) {

@@ -16,23 +16,29 @@
 // - 新数据写到新的 SSTable → 写都是顺序的
 // - 旧数据被 Compaction 合并清理
 //
-// 【文件格式】
+// 【文件格式 v2 — 带 Bloom Filter】
 // ┌──────────────────────┐
 // │  Header (定长 32B)    │  magic, entry_count, index_interval
+// │                       │  reserved[0..7] = index_region_offset
+// │                       │  reserved[8..11]= bloom_offset (0=无)
 // ├──────────────────────┤
 // │  Data Region         │  entry 按 key 排序依次写入
 // │  [key_len|key|       │
 // │   val_len|value]*    │
+// ├──────────────────────┤
+// │  Bloom Filter        │  [num_hash(4B)][bitmap_bytes(4B)][bitmap]
+// │  (可选)              │  概率数据结构，快速判断 key 是否存在
 // ├──────────────────────┤
 // │  Index Region        │  每隔 index_interval 条记录一个位置
 // │  [key_len|key|       │  用于二分查找定位
 // │   data_offset]*      │
 // └──────────────────────┘
 //
-// 【查询流程】
+// 【查询流程（优化后）】
 // 1. 打开文件，读 Header
-// 2. 在 Index 区域二分查找 → 找到 ≤ 目标 key 的最大 index 条目
-// 3. 从该 offset 开始顺序扫描 Data 区域，直到找到 key 或超过 key
+// 2. ★ 检查 Bloom Filter → 如果说"不存在"，直接返回 false
+// 3. 在 Index 区域二分查找 → 找到 ≤ 目标 key 的最大 index 条目
+// 4. 从该 offset 开始顺序扫描 Data 区域，直到找到 key 或超过 key
 // ============================================================================
 
 namespace lsm {
@@ -54,16 +60,23 @@ public:
 
     // ---- 构建（静态工厂方法）----
     // 从 MemTable 的迭代器构建新 SSTable，key/value 均为字符串
-    // 这是你第一次接触到 C++ 的文件写入，下面会详细注释每一步
+    // bloom_bits_per_key: 每个 key 分配多少 bit 给 Bloom Filter（默认 10，~1% 误判率）
+    //   传 0 表示不构建 Bloom Filter
     class MemTableIterator;  // 抽象接口，避免循环依赖
     static SSTable build(const std::string& filepath,
                          MemTableIterator& it,
-                         int index_interval = 16);
+                         int index_interval = 16,
+                         int bloom_bits_per_key = 10);
 
     // ---- 查询 ----
     // 查找 key，成功返回 true 并写入 value
     // 注意：value 可能是 TOMBSTONE（调用方需要在上层处理）
     bool get(const std::string& key, std::string& value) const;
+
+    // ---- Bloom Filter ----
+    // 快速判断 key "可能"存在（不保证100%准确，但"不存在"是100%确定的）
+    // 用于在二分查找前快速过滤掉"肯定不包含"的 SSTable
+    bool maybe_contains(const std::string& key) const;
 
     // ---- 元信息 ----
     const std::string& filepath() const { return filepath_; }
@@ -119,6 +132,11 @@ private:
 
     // index 区域在文件中的起始位置（写完 data 后记录）
     uint64_t index_region_offset_;
+
+    // ---- Bloom Filter 成员 ----
+    bool         has_bloom_ = false;
+    uint32_t     bloom_num_hash_ = 0;
+    std::vector<uint8_t> bloom_bitmap_;
 };
 
 // ============================================================================

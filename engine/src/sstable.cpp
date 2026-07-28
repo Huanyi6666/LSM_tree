@@ -67,6 +67,74 @@ static std::string read_string(std::ifstream& in) {
 }
 
 // ============================================================================
+// Bloom Filter 工具
+// ============================================================================
+
+// FNV-1a 64-bit hash（与 std::hash 搭配做双哈希）
+// FNV: Fowler–Noll–Vo，简单且分布均匀的非加密哈希
+//手动哈希
+static uint64_t fnv1a_64(const std::string& s) {
+    uint64_t hash = 14695981039346656037ULL;   // FNV offset basis
+    for (char c : s) {
+        hash ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+        hash *= 1099511628211ULL;               // FNV prime
+    }
+    return hash;
+}
+
+// 计算最优哈希函数数量：k = (bits_per_key) * ln(2)
+static uint32_t optimal_num_hashes(int bits_per_key) {
+    if (bits_per_key <= 0) return 0;
+    // ln(2) ≈ 0.693, bits_per_key * 0.693 ≈ bits_per_key * 693 / 1000
+    uint32_t k = static_cast<uint32_t>(bits_per_key * 0.693 + 0.5);
+    return k < 1 ? 1 : k;
+}
+
+// 在位图中设置第 pos 位
+static void bloom_set_bit(std::vector<uint8_t>& bitmap, uint64_t pos) {
+    bitmap[pos / 8] |= (1U << (pos % 8));
+}
+
+// 在位图中读取第 pos 位
+static bool bloom_get_bit(const std::vector<uint8_t>& bitmap, uint64_t pos) {
+    return (bitmap[pos / 8] & (1U << (pos % 8))) != 0;
+}
+
+// 对 key 做 k 次哈希，调用 callback(pos) 对每个位置
+template<typename Func>
+static void bloom_hash(const std::string& key, uint32_t num_hashes, uint64_t bitmap_bits, Func callback) {
+    uint64_t h1 = std::hash<std::string>{}(key);//std函数的哈希
+    uint64_t h2 = fnv1a_64(key);
+    // 双哈希: pos_i = (h1 + i * h2) % bitmap_bits(若h2%bits==0会导致只有一个bit标记位，大幅提升假阳性)
+    for (uint32_t i = 0; i < num_hashes; ++i) {
+        uint64_t pos = (h1 + i * h2) % bitmap_bits;//h1+ih2做双哈希
+        //把双哈希得到的值进行bitmap映射
+        callback(pos);
+    }
+}
+
+// 将一个 key 插入 Bloom Filter
+static void bloom_insert(const std::string& key, uint32_t num_hashes,
+                          std::vector<uint8_t>& bitmap) {
+    uint64_t bits = static_cast<uint64_t>(bitmap.size()) * 8;
+    bloom_hash(key, num_hashes, bits, [&](uint64_t pos) {
+        bloom_set_bit(bitmap, pos);
+    });
+}
+
+// 检查 key 是否可能存在
+static bool bloom_check(const std::string& key, uint32_t num_hashes,
+                         const std::vector<uint8_t>& bitmap) {
+    uint64_t bits = static_cast<uint64_t>(bitmap.size()) * 8;
+    bool found = true;
+    //逐位检查是否为1
+    bloom_hash(key, num_hashes, bits, [&](uint64_t pos) {
+        if (!bloom_get_bit(bitmap, pos)) found = false;
+    });
+    return found;
+}
+
+// ============================================================================
 // Header 读写
 // ============================================================================
 void SSTable::write_header(std::ofstream& out, const SSTable::Header& hdr) {
@@ -142,7 +210,8 @@ SSTable::read_index(std::ifstream& in,
 // ============================================================================
 SSTable SSTable::build(const std::string& filepath,
                        MemTableIterator& it,
-                       int index_interval) {
+                       int index_interval,
+                       int bloom_bits_per_key) {
     // 【知识点】std::ofstream — 输出文件流
     // std::ios::binary 阻止文本模式转换（如 Windows 上 \n → \r\n）
     std::ofstream out(filepath, std::ios::binary);
@@ -150,18 +219,16 @@ SSTable SSTable::build(const std::string& filepath,
         throw std::runtime_error("Cannot create SSTable file: " + filepath);
     }
 
-    // 第一阶段：写入 Data Region（先跳过 header，写完 data 再回填）
+    // 第一阶段：写入 Data Region + 收集索引和所有 key
     //
     // 文件当前布局：
     // [ (预留 32 字节 header) ][ entry 0 ][ entry 1 ]...
     //
-    // 为什么要跳过 header 先不写？
-    // → 因为 header 里需要 entry_count，但我们现在还不知道总共有多少条目。
-    //    所以我们先跳过 32 字节，写完所有条目后再回来填 header。
+    // 同时收集所有 key（用于后续构建 Bloom Filter）和索引条目
     out.seekp(HEADER_SIZE);  // 跳过 header
 
-    // 在内存中积累索引（稀疏索引：每 index_interval 条记录一个位置）
     std::vector<IndexEntry> index;
+    std::vector<std::string> all_keys;   // 收集所有 key 供 Bloom Filter 使用
     uint32_t count = 0;
 
     while (it.valid()) {
@@ -172,14 +239,40 @@ SSTable SSTable::build(const std::string& filepath,
             ie.data_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
             index.push_back(std::move(ie));
         }
-        //写入data
+        all_keys.push_back(it.key());  // 收集 key
         write_entry(out, it.key(), it.value());
         it.next();
         ++count;
     }
 
+    // ---- Bloom Filter 构建 ----
+    uint64_t bloom_offset = 0;
+    uint32_t num_hashes = 0;
+    uint32_t bitmap_bytes = 0;
+
+    if (bloom_bits_per_key > 0 && count > 0) {
+        // 计算哈希函数个数
+        num_hashes = optimal_num_hashes(bloom_bits_per_key);
+        uint64_t total_bits = static_cast<uint64_t>(count) * bloom_bits_per_key;
+        // bitmap 至少 8 字节（64 bit），且是字节对齐的
+        bitmap_bytes = static_cast<uint32_t>((total_bits + 7) / 8);
+        if (bitmap_bytes < 8) bitmap_bytes = 8;
+
+        // 构建位图
+        std::vector<uint8_t> bitmap(bitmap_bytes, 0);
+        for (const auto& k : all_keys) {
+            bloom_insert(k, num_hashes, bitmap);
+        }
+
+        // 记录 Bloom Filter 区域起始位置，写入文件
+        bloom_offset = out.tellp();
+        write_uint32(out, num_hashes);
+        write_uint32(out, bitmap_bytes);
+        out.write(reinterpret_cast<const char*>(bitmap.data()), bitmap_bytes);
+    }
+
     // 第二阶段：写入 Index Region
-    // 索引紧跟在数据后面
+    // 索引紧跟在 Bloom Filter 后面（如果没有 Bloom Filter，则紧跟在 Data 后面）
     uint64_t index_start = out.tellp();  // 记下索引起始位置
     for (const auto& ie : index) {
         write_string(out, ie.key);
@@ -194,8 +287,10 @@ SSTable SSTable::build(const std::string& filepath,
     hdr.entry_count    = count;
     hdr.index_interval = static_cast<uint32_t>(index_interval);
     std::memset(hdr.reserved, 0, sizeof(hdr.reserved));
-    // 在 reserved[0..7] 中存储 index_region_offset，方便后续读取
+    // 把index起始位置放入hdr.reserved记录
     std::memcpy(hdr.reserved, &index_start, sizeof(index_start));
+    // hdr.reserved下一位就是bloom过滤器的起始位置
+    std::memcpy(hdr.reserved + 8, &bloom_offset, sizeof(uint32_t));
     write_header(out, hdr);
 
     out.close();
@@ -220,8 +315,10 @@ SSTable::SSTable(const std::string& filepath)
     , entry_count_(0)
     , index_interval_(0)
     , index_region_offset_(0)
+    , has_bloom_(false)
+    , bloom_num_hash_(0)
 {
-    // 【知识点】打开已有文件并解析 header + index
+    // 【知识点】打开已有文件并解析 header + bloom + index
     file_.open(filepath, std::ios::binary);
     if (!file_.is_open()) {
         throw std::runtime_error("Cannot open SSTable: " + filepath);
@@ -237,20 +334,35 @@ SSTable::SSTable(const std::string& filepath)
     entry_count_     = hdr.entry_count;
     index_interval_  = hdr.index_interval;
 
-    // 计算 index 区域位置
-    // 用 reserved 的前 8 字节存储 index_offset。
-
-    // 当前 reserved[0..7] 存了 index_offset
-    // 我们先尝试从 reserved 中读出：
+    // 从 reserved 读取 index_region_offset
     uint64_t idx_off = 0;
     std::memcpy(&idx_off, hdr.reserved, 8);
     if (idx_off > 0) {
         index_region_offset_ = idx_off;
     } else {
-        // 老格式：需要手动扫描找到 index 区域
-        // 这里暂时先报错，因为我们的 build() 会写这个字段
         throw std::runtime_error("SSTable missing index offset (old format?)");
     }
+
+    // ---- 读取 Bloom Filter ----
+    // reserved[8..11]: bloom_offset（0 = 旧格式，没有 Bloom Filter）
+    uint32_t bloom_off = 0;
+    //获取bloom偏移量(bloom filter起始地址)
+    std::memcpy(&bloom_off, hdr.reserved + 8, sizeof(uint32_t));
+    //若存在bloomfilter则进行后续操作
+    if (bloom_off > 0 && bloom_off < index_region_offset_) {
+        // 跳到 Bloom Filter 区域
+        file_.seekg(bloom_off);
+        bloom_num_hash_ = read_uint32(file_);
+        uint32_t bitmap_bytes = read_uint32(file_);
+
+        if (bloom_num_hash_ > 0 && bitmap_bytes > 0 &&
+            bloom_off + 8 + bitmap_bytes <= index_region_offset_) {
+            bloom_bitmap_.resize(bitmap_bytes);
+            file_.read(reinterpret_cast<char*>(bloom_bitmap_.data()), bitmap_bytes);
+            has_bloom_ = !file_.fail();
+        }
+    }
+    // 如果 bloom_off == 0，has_bloom_ 保持 false（旧文件兼容）
 
     // 读取索引到内存
     index_ = read_index(file_, index_region_offset_,
@@ -270,20 +382,28 @@ SSTable::SSTable(SSTable&& other) noexcept
     , index_interval_(other.index_interval_)
     , index_(std::move(other.index_))
     , index_region_offset_(other.index_region_offset_)
+    , has_bloom_(other.has_bloom_)
+    , bloom_num_hash_(other.bloom_num_hash_)
+    , bloom_bitmap_(std::move(other.bloom_bitmap_))
 {
     other.entry_count_ = 0;
+    other.has_bloom_ = false;
 }
 
 SSTable& SSTable::operator=(SSTable&& other) noexcept {
     if (this != &other) {
         if (file_.is_open()) file_.close();
-        filepath_      = std::move(other.filepath_);
-        file_          = std::move(other.file_);
-        entry_count_   = other.entry_count_;
-        index_interval_ = other.index_interval_;
-        index_          = std::move(other.index_);
+        filepath_           = std::move(other.filepath_);
+        file_               = std::move(other.file_);
+        entry_count_        = other.entry_count_;
+        index_interval_     = other.index_interval_;
+        index_              = std::move(other.index_);
         index_region_offset_ = other.index_region_offset_;
-        other.entry_count_ = 0;
+        has_bloom_          = other.has_bloom_;
+        bloom_num_hash_     = other.bloom_num_hash_;
+        bloom_bitmap_       = std::move(other.bloom_bitmap_);
+        other.entry_count_  = 0;
+        other.has_bloom_    = false;
     }
     return *this;
 }
@@ -293,6 +413,11 @@ SSTable& SSTable::operator=(SSTable&& other) noexcept {
 // ============================================================================
 bool SSTable::get(const std::string& key, std::string& value) const {
     if (!file_.is_open() || index_.empty()) {
+        return false;
+    }
+
+    // ★ Bloom Filter 快速过滤：如果明确不存在，直接返回
+    if (!maybe_contains(key)) {
         return false;
     }
 
@@ -329,6 +454,17 @@ bool SSTable::get(const std::string& key, std::string& value) const {
         }
     }
     return false;
+}
+
+// ============================================================================
+// Bloom Filter 查询
+// ============================================================================
+bool SSTable::maybe_contains(const std::string& key) const {
+    // 如果没有 Bloom Filter（旧文件），保守返回 true（"可能存在"）
+    if (!has_bloom_) {
+        return true;
+    }
+    return bloom_check(key, bloom_num_hash_, bloom_bitmap_);
 }
 
 // ============================================================================
