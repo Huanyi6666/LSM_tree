@@ -9,36 +9,44 @@
 // ============================================================================
 // SSTable — Sorted String Table（不可变的磁盘排序文件）
 //
-// 【SSTable 在整个 LSM-tree 中的角色】
-// MemTable 写满了 → 冻结 → 按 key 顺序刷到磁盘 → 变成一个 SSTable
-// SSTable 一旦写入就不再修改（不可变），这是 LSM-tree 写性能高的核心原因：
-// - 不需要原地更新 → 不用随机磁盘 IO
-// - 新数据写到新的 SSTable → 写都是顺序的
-// - 旧数据被 Compaction 合并清理
+// 【文件格式 v2 — Block-based + Bloom Filter】
 //
-// 【文件格式 v2 — 带 Bloom Filter】
-// ┌──────────────────────┐
-// │  Header (定长 32B)    │  magic, entry_count, index_interval
-// │                       │  reserved[0..7] = index_region_offset
-// │                       │  reserved[8..11]= bloom_offset (0=无)
-// ├──────────────────────┤
-// │  Data Region         │  entry 按 key 排序依次写入
-// │  [key_len|key|       │
-// │   val_len|value]*    │
-// ├──────────────────────┤
-// │  Bloom Filter        │  [num_hash(4B)][bitmap_bytes(4B)][bitmap]
-// │  (可选)              │  概率数据结构，快速判断 key 是否存在
-// ├──────────────────────┤
-// │  Index Region        │  每隔 index_interval 条记录一个位置
-// │  [key_len|key|       │  用于二分查找定位
-// │   data_offset]*      │
-// └──────────────────────┘
+// ┌──────────────────────────────┐
+// │  Header (定长 40B)            │
+// │  magic(8) | version(4)=2     │
+// │  entry_count(4)               │  全部条目总数
+// │  block_size(4)                │  每块目标字节数（默认 4096）
+// │  reserved[0..7] = blk_idx_off│  块索引区起始位置
+// │  reserved[8..15]= bloom_off  │  Bloom Filter 起始位置 (0=无)
+// │  reserved[16..19] (padding)  │
+// ├──────────────────────────────┤
+// │  Block 0                     │
+// │  [min_key_len(4)][min_key]   │  块内最小 key
+// │  [max_key_len(4)][max_key]   │  块内最大 key
+// │  [num_entries(4)]            │  块内条目数
+// │  [data_bytes(4)]             │  块内 entry 数据总字节数
+// │  [entry 0][entry 1]...       │  key_len|key|val_len|value...
+// ├──────────────────────────────┤
+// │  Block 1...                  │
+// ├──────────────────────────────┤
+// │  Bloom Filter（可选）         │
+// │  [num_hash(4)][bm_bytes(4)]  │
+// │  [bitmap...]                 │
+// ├──────────────────────────────┤
+// │  Block Index                 │
+// │  [num_blocks(4)]             │
+// │  [min_key][block_offset(8B)]*│  按 min_key 排序，用于二分查找
+// └──────────────────────────────┘
 //
-// 【查询流程（优化后）】
-// 1. 打开文件，读 Header
-// 2. ★ 检查 Bloom Filter → 如果说"不存在"，直接返回 false
-// 3. 在 Index 区域二分查找 → 找到 ≤ 目标 key 的最大 index 条目
-// 4. 从该 offset 开始顺序扫描 Data 区域，直到找到 key 或超过 key
+// 【查询流程】
+// 1. Bloom Filter → 是否存在？否 → 直接返回 false
+// 2. 块索引二分查找 → 定位到可能包含 key 的块
+// 3. 读块头 → 检查 key 是否在 [min_key, max_key] 范围内
+// 4. 块内顺序扫描 → 找到 key 或超过 max_key
+//
+// 【相比 v1 扁平格式的优势】
+// - 每块有 min/max key：二分定位后最多扫一个块（~4KB），不会跨块扫描
+// - 数据组织更紧凑，适合大 SSTable
 // ============================================================================
 
 namespace lsm {
@@ -59,23 +67,18 @@ public:
     SSTable& operator=(SSTable&&) noexcept;
 
     // ---- 构建（静态工厂方法）----
-    // 从 MemTable 的迭代器构建新 SSTable，key/value 均为字符串
-    // bloom_bits_per_key: 每个 key 分配多少 bit 给 Bloom Filter（默认 10，~1% 误判率）
-    //   传 0 表示不构建 Bloom Filter
+    // block_size: 每个数据块的目标大小（字节），默认 4096
+    // bloom_bits_per_key: Bloom Filter 参数，0 = 禁用
     class MemTableIterator;  // 抽象接口，避免循环依赖
     static SSTable build(const std::string& filepath,
                          MemTableIterator& it,
-                         int index_interval = 16,
+                         uint32_t block_size = 4096,
                          int bloom_bits_per_key = 10);
 
     // ---- 查询 ----
-    // 查找 key，成功返回 true 并写入 value
-    // 注意：value 可能是 TOMBSTONE（调用方需要在上层处理）
     bool get(const std::string& key, std::string& value) const;
 
     // ---- Bloom Filter ----
-    // 快速判断 key "可能"存在（不保证100%准确，但"不存在"是100%确定的）
-    // 用于在二分查找前快速过滤掉"肯定不包含"的 SSTable
     bool maybe_contains(const std::string& key) const;
 
     // ---- 元信息 ----
@@ -84,32 +87,34 @@ public:
     bool is_open() const { return file_.is_open(); }
 
     // ---- 迭代器 ----
-    // 遍历所有条目，供 Compaction 使用
     class Iterator;
     Iterator begin() const;
 
 private:
     // ---- 文件格式常量 ----
     static constexpr uint64_t MAGIC = 0x4C425453534D534CULL;  // "LSMSSTBL"
-    static constexpr uint32_t VERSION = 1;
-    static constexpr size_t HEADER_SIZE = 32;   // 头部定长 32 字节
+    static constexpr uint32_t VERSION = 2;   // v2: block-based format
+    static constexpr size_t HEADER_SIZE = 40;
 
-    // 头部结构（序列化到文件开头）
+    // 头部结构
     struct Header {
-        uint64_t magic;          // 魔数，验证文件类型
-        uint32_t version;        // 格式版本
-        uint32_t entry_count;    // 条目总数
-        uint32_t index_interval; // 索引间距（每 N 条一个索引点）
-        uint8_t  reserved[12];   // 保留填充到 32 字节
+        uint64_t magic;
+        uint32_t version;
+        uint32_t entry_count;
+        uint32_t block_size;       // v1 叫 index_interval，v2 复用为 block_size
+        uint8_t  reserved[20];     // [0..7]=block_index_offset, [8..15]=bloom_offset, [16..19]=padding
     };
 
-    // 索引条目（内存中）
-    struct IndexEntry {
-        std::string key;
-        uint64_t data_offset;    // 该 key 在 Data Region 中的文件偏移
+    // 块元数据（内存中的块索引条目）
+    struct BlockMeta {
+        std::string min_key;
+        std::string max_key;
+        uint64_t offset;          // 块在文件中的起始位置
+        uint32_t num_entries;     // 块内条目数
+        uint32_t data_bytes;      // 块内 entry 数据总字节数
     };
 
-    // 读写辅助方法（static — 不依赖实例，build() 可用）
+    // 读写辅助方法
     static void write_header(std::ofstream& out, const Header& hdr);
     static Header read_header(std::ifstream& in);
     static void write_entry(std::ofstream& out,
@@ -118,20 +123,16 @@ private:
     static bool read_entry(std::ifstream& in,
                            std::string& key,
                            std::string& value);
-    static std::vector<IndexEntry> read_index(std::ifstream& in,
-                                              uint64_t index_start,
-                                              uint32_t entry_count,
-                                              uint32_t index_interval);
+
+    // 读一个完整的块（给定 offset，解析元数据和所有条目）
+    static BlockMeta read_block_meta(std::ifstream& in, uint64_t offset);
 
     // ---- 成员 ----
     std::string filepath_;
-    mutable std::ifstream file_;     // mutable: const get() 中也可用
-    uint32_t entry_count_;
-    uint32_t index_interval_;
-    std::vector<IndexEntry> index_;  // 内存中的索引
-
-    // index 区域在文件中的起始位置（写完 data 后记录）
-    uint64_t index_region_offset_;
+    mutable std::ifstream file_;
+    uint32_t entry_count_ = 0;
+    uint32_t block_size_ = 0;
+    std::vector<BlockMeta> block_index_;   // 块索引（按 min_key 排序）
 
     // ---- Bloom Filter 成员 ----
     bool         has_bloom_ = false;
@@ -141,7 +142,6 @@ private:
 
 // ============================================================================
 // MemTable 迭代器的抽象接口
-// SSTable::build() 只需要 "能遍历键值对" 的东西，不关心它来自 MemTable 还是别处
 // ============================================================================
 class SSTable::MemTableIterator {
 public:
@@ -153,7 +153,7 @@ public:
 };
 
 // ============================================================================
-// SSTable 迭代器 — 供 Compaction 按序遍历
+// SSTable 迭代器 — 供 Compaction 按序遍历所有块
 // ============================================================================
 class SSTable::Iterator {
 public:

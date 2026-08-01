@@ -1,0 +1,90 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug SSTable Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_sstable.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build sstable test"
+        },
+        {
+            "name": "Debug LSMTree Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_lsm_tree.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build lsm_tree test"
+        },
+        {
+            "name": "Debug Bloom Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_bloom.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build bloom test"
+        },
+        {
+            "name": "Debug Compaction Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_compaction.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build compaction test"
+        },
+        {
+            "name": "Debug WAL Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_wal.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build wal test"
+        }
+    ]
+}

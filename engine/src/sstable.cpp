@@ -142,17 +142,17 @@ void SSTable::write_header(std::ofstream& out, const SSTable::Header& hdr) {
     write_uint64(out, hdr.magic);
     write_uint32(out, hdr.version);
     write_uint32(out, hdr.entry_count);
-    write_uint32(out, hdr.index_interval);
-    // 写入 reserved 字段（包含 index_region_offset）
+    write_uint32(out, hdr.block_size);
+    // 写入 reserved 字段（包含 block_index_offset 和 bloom_offset）
     out.write(reinterpret_cast<const char*>(hdr.reserved), sizeof(hdr.reserved));
 }
 
 SSTable::Header SSTable::read_header(std::ifstream& in) {
     Header hdr;
-    hdr.magic          = read_uint64(in);
-    hdr.version        = read_uint32(in);
-    hdr.entry_count    = read_uint32(in);
-    hdr.index_interval = read_uint32(in);
+    hdr.magic       = read_uint64(in);
+    hdr.version     = read_uint32(in);
+    hdr.entry_count = read_uint32(in);
+    hdr.block_size  = read_uint32(in);
     in.read(reinterpret_cast<char*>(hdr.reserved), sizeof(hdr.reserved));
     return hdr;
 }
@@ -182,27 +182,18 @@ bool SSTable::read_entry(std::ifstream& in,
 }
 
 // ============================================================================
-// 索引读写
+// 块元数据读写 — 从给定 offset 读取一个 Block 的头部信息
 // ============================================================================
-std::vector<SSTable::IndexEntry>
-SSTable::read_index(std::ifstream& in,
-                    uint64_t index_start,
-                    uint32_t entry_count,
-                    uint32_t index_interval) {
-    std::vector<IndexEntry> index;
-    // 计算索引条目数量为条目数量
-    uint32_t index_count = (entry_count + index_interval - 1) / index_interval;
-    //把指针指向索引位置
-    in.seekg(index_start);
-    for (uint32_t i = 0; i < index_count; ++i) {
-        //每经过一个索引就读一次索引对应的值与偏移量然后放入index
-        IndexEntry ie;
-        ie.key = read_string(in);
-        ie.data_offset = read_uint64(in);
-        index.push_back(std::move(ie));
-    }
-    //最后返回一个包含所有索引值与偏移量的vector index
-    return index;
+SSTable::BlockMeta SSTable::read_block_meta(std::ifstream& in, uint64_t offset) {
+    BlockMeta meta;
+    meta.offset = offset;
+    in.seekg(offset);
+
+    meta.min_key     = read_string(in);  // [min_key_len][min_key_data]
+    meta.max_key     = read_string(in);  // [max_key_len][max_key_data]
+    meta.num_entries = read_uint32(in);
+    meta.data_bytes  = read_uint32(in);
+    return meta;
 }
 
 // ============================================================================
@@ -210,7 +201,7 @@ SSTable::read_index(std::ifstream& in,
 // ============================================================================
 SSTable SSTable::build(const std::string& filepath,
                        MemTableIterator& it,
-                       int index_interval,
+                       uint32_t block_size,
                        int bloom_bits_per_key) {
     // 【知识点】std::ofstream — 输出文件流
     // std::ios::binary 阻止文本模式转换（如 Windows 上 \n → \r\n）
@@ -219,41 +210,99 @@ SSTable SSTable::build(const std::string& filepath,
         throw std::runtime_error("Cannot create SSTable file: " + filepath);
     }
 
-    // 第一阶段：写入 Data Region + 收集索引和所有 key
+    // 跳过 header 占位（最后回填）
     //
     // 文件当前布局：
-    // [ (预留 32 字节 header) ][ entry 0 ][ entry 1 ]...
+    // [ (预留 32 字节 header) ][ Block 0 ][ Block 1 ]...[ Bloom ][ Block Index ]
     //
-    // 同时收集所有 key（用于后续构建 Bloom Filter）和索引条目
+    // 为什么要跳过 header 先不写？
+    // → 因为 header 里需要 entry_count 和块索引偏移量，
+    //    但我们现在还不知道总共有多少条目，所以先跳过，
+    //    写完所有内容后再回填 header。
     out.seekp(HEADER_SIZE);  // 跳过 header
 
-    std::vector<IndexEntry> index;
-    std::vector<std::string> all_keys;   // 收集所有 key 供 Bloom Filter 使用
-    uint32_t count = 0;
+    // ---- 第一阶段：按块写入所有 entry ----
+    //
+    // 在内存中积累一个块的 entry，满了就一次性写出整个块。
+
+    struct PendingBlock {
+        std::string min_key;
+        std::string max_key;
+        std::vector<std::pair<std::string, std::string>> entries;
+        uint32_t data_bytes = 0;   // 仅 entry 数据的字节数（不含块元数据）
+    };
+
+    std::vector<std::string>      all_keys;     // 供 Bloom Filter 使用
+    std::vector<BlockMeta>        block_index;  // 块索引
+
+    PendingBlock pending;
+
+    // Lambda：将当前积累的块写出到文件
+    auto flush_block = [&]() {
+        if (pending.entries.empty()) return;
+
+        uint64_t block_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
+
+        // 写块头：[min_key][max_key][num_entries(4B)][data_bytes(4B)]
+        write_string(out, pending.min_key);
+        write_string(out, pending.max_key);
+        write_uint32(out, static_cast<uint32_t>(pending.entries.size()));
+        write_uint32(out, pending.data_bytes);
+
+        // 写块内所有 entry
+        for (const auto& kv : pending.entries) {
+            write_entry(out, kv.first, kv.second);
+        }
+
+        // 记录到块索引
+        BlockMeta meta;
+        meta.min_key     = pending.min_key;
+        meta.max_key     = pending.max_key;
+        meta.offset      = block_offset;
+        meta.num_entries = static_cast<uint32_t>(pending.entries.size());
+        meta.data_bytes  = pending.data_bytes;
+        block_index.push_back(std::move(meta));
+
+        pending = PendingBlock{};  // 重置
+    };
+
+    uint32_t total_count = 0;
 
     while (it.valid()) {
-        // 每隔 index_interval 条，记录当前位置为索引点
-        if (count % index_interval == 0) {
-            IndexEntry ie;
-            ie.key = it.key();
-            ie.data_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
-            index.push_back(std::move(ie));
+        // 计算当前 entry 的字节开销：key_len(4)+key + val_len(4)+value
+        uint32_t entry_bytes = 4 + static_cast<uint32_t>(it.key().size())
+                             + 4 + static_cast<uint32_t>(it.value().size());
+
+        // 如果当前块加上这条 entry 会超出 block_size，先刷掉当前块
+        if (!pending.entries.empty() && pending.data_bytes + entry_bytes > block_size) {
+            flush_block();
         }
+
+        // 加入当前块
+        if (pending.entries.empty()) {
+            pending.min_key = it.key();
+        }
+        pending.max_key = it.key();
+        pending.entries.emplace_back(it.key(), it.value());
+        pending.data_bytes += entry_bytes;
+
         all_keys.push_back(it.key());  // 收集 key
-        write_entry(out, it.key(), it.value());
         it.next();
-        ++count;
+        ++total_count;
     }
 
-    // ---- Bloom Filter 构建 ----
+    // 刷最后一个（不满的）块
+    flush_block();
+
+    // ---- 第二阶段：Bloom Filter ----
     uint64_t bloom_offset = 0;
     uint32_t num_hashes = 0;
     uint32_t bitmap_bytes = 0;
 
-    if (bloom_bits_per_key > 0 && count > 0) {
+    if (bloom_bits_per_key > 0 && total_count > 0) {
         // 计算哈希函数个数
         num_hashes = optimal_num_hashes(bloom_bits_per_key);
-        uint64_t total_bits = static_cast<uint64_t>(count) * bloom_bits_per_key;
+        uint64_t total_bits = static_cast<uint64_t>(total_count) * bloom_bits_per_key;
         // bitmap 至少 8 字节（64 bit），且是字节对齐的
         bitmap_bytes = static_cast<uint32_t>((total_bits + 7) / 8);
         if (bitmap_bytes < 8) bitmap_bytes = 8;
@@ -271,26 +320,29 @@ SSTable SSTable::build(const std::string& filepath,
         out.write(reinterpret_cast<const char*>(bitmap.data()), bitmap_bytes);
     }
 
-    // 第二阶段：写入 Index Region
-    // 索引紧跟在 Bloom Filter 后面（如果没有 Bloom Filter，则紧跟在 Data 后面）
-    uint64_t index_start = out.tellp();  // 记下索引起始位置
-    for (const auto& ie : index) {
-        write_string(out, ie.key);
-        write_uint64(out, ie.data_offset);
+    // ---- 第三阶段：Block Index ----
+    // 格式: [num_blocks(4B)] [min_key][block_offset(8B)]...
+    uint64_t block_index_offset = out.tellp();  // 记下块索引起始位置
+
+    write_uint32(out, static_cast<uint32_t>(block_index.size()));
+
+    for (const auto& bm : block_index) {
+        write_string(out, bm.min_key);
+        write_uint64(out, bm.offset);
     }
 
-    // 第三阶段：回填 Header
+    // ---- 第四阶段：回填 Header ----
     out.seekp(0);  // 回到文件开头
     Header hdr;
-    hdr.magic          = MAGIC;
-    hdr.version        = VERSION;
-    hdr.entry_count    = count;
-    hdr.index_interval = static_cast<uint32_t>(index_interval);
+    hdr.magic       = MAGIC;
+    hdr.version     = VERSION;
+    hdr.entry_count = total_count;
+    hdr.block_size  = block_size;
     std::memset(hdr.reserved, 0, sizeof(hdr.reserved));
-    // 把index起始位置放入hdr.reserved记录
-    std::memcpy(hdr.reserved, &index_start, sizeof(index_start));
+    // reserved[0..7]: block_index_offset
+    std::memcpy(hdr.reserved, &block_index_offset, sizeof(block_index_offset));
     // hdr.reserved下一位就是bloom过滤器的起始位置
-    std::memcpy(hdr.reserved + 8, &bloom_offset, sizeof(uint32_t));
+    std::memcpy(hdr.reserved + 8, &bloom_offset, sizeof(uint64_t));
     write_header(out, hdr);
 
     out.close();
@@ -304,21 +356,15 @@ SSTable SSTable::build(const std::string& filepath,
 // 构造 / 析构 / 移动
 // ============================================================================
 SSTable::SSTable()
-    : filepath_()
-    , entry_count_(0)
-    , index_interval_(0)
-    , index_region_offset_(0)
+    : entry_count_(0), block_size_(0)
 {}
 
 SSTable::SSTable(const std::string& filepath)
     : filepath_(filepath)
-    , entry_count_(0)
-    , index_interval_(0)
-    , index_region_offset_(0)
-    , has_bloom_(false)
-    , bloom_num_hash_(0)
+    , entry_count_(0), block_size_(0)
+    , has_bloom_(false), bloom_num_hash_(0)
 {
-    // 【知识点】打开已有文件并解析 header + bloom + index
+    // 【知识点】打开已有文件并解析 header + bloom + block_index
     file_.open(filepath, std::ios::binary);
     if (!file_.is_open()) {
         throw std::runtime_error("Cannot open SSTable: " + filepath);
@@ -330,43 +376,59 @@ SSTable::SSTable(const std::string& filepath)
     if (hdr.magic != MAGIC) {
         throw std::runtime_error("Invalid SSTable file (bad magic): " + filepath);
     }
+    if (hdr.version != VERSION) {
+        throw std::runtime_error(
+            "Unsupported SSTable version " + std::to_string(hdr.version)
+            + " (expected " + std::to_string(VERSION) + "). "
+            + "Please rebuild data with current version.");
+    }
 
-    entry_count_     = hdr.entry_count;
-    index_interval_  = hdr.index_interval;
+    entry_count_ = hdr.entry_count;
+    block_size_  = hdr.block_size;
 
-    // 从 reserved 读取 index_region_offset
-    uint64_t idx_off = 0;
-    std::memcpy(&idx_off, hdr.reserved, 8);
-    if (idx_off > 0) {
-        index_region_offset_ = idx_off;
-    } else {
-        throw std::runtime_error("SSTable missing index offset (old format?)");
+    // ---- 读取 Block Index ----
+    // reserved[0..7]: block_index_offset
+    uint64_t block_idx_off = 0;
+    std::memcpy(&block_idx_off, hdr.reserved, 8);
+
+    file_.seekg(block_idx_off);
+    uint32_t num_blocks = read_uint32(file_);
+
+    block_index_.reserve(num_blocks);
+    for (uint32_t i = 0; i < num_blocks; ++i) {
+        std::string min_key    = read_string(file_);
+        uint64_t    blk_offset = read_uint64(file_);
+
+        // 保存块索引区的读取位置，因为 read_block_meta 会 seek 到块位置
+        uint64_t saved_pos = file_.tellg();
+
+        BlockMeta meta = read_block_meta(file_, blk_offset);
+        block_index_.push_back(std::move(meta));
+
+        // 恢复块索引区的读取位置，继续读下一个索引条目
+        file_.seekg(saved_pos);
     }
 
     // ---- 读取 Bloom Filter ----
-    // reserved[8..11]: bloom_offset（0 = 旧格式，没有 Bloom Filter）
-    uint32_t bloom_off = 0;
+    // reserved[8..15]: bloom_offset（0 = 旧格式，没有 Bloom Filter）
+    uint64_t bloom_off = 0;
     //获取bloom偏移量(bloom filter起始地址)
-    std::memcpy(&bloom_off, hdr.reserved + 8, sizeof(uint32_t));
+    std::memcpy(&bloom_off, hdr.reserved + 8, sizeof(uint64_t));
     //若存在bloomfilter则进行后续操作
-    if (bloom_off > 0 && bloom_off < index_region_offset_) {
+    if (bloom_off > 0 && bloom_off < block_idx_off) {
         // 跳到 Bloom Filter 区域
         file_.seekg(bloom_off);
         bloom_num_hash_ = read_uint32(file_);
         uint32_t bitmap_bytes = read_uint32(file_);
 
         if (bloom_num_hash_ > 0 && bitmap_bytes > 0 &&
-            bloom_off + 8 + bitmap_bytes <= index_region_offset_) {
+            bloom_off + 8 + bitmap_bytes <= block_idx_off) {
             bloom_bitmap_.resize(bitmap_bytes);
             file_.read(reinterpret_cast<char*>(bloom_bitmap_.data()), bitmap_bytes);
             has_bloom_ = !file_.fail();
         }
     }
     // 如果 bloom_off == 0，has_bloom_ 保持 false（旧文件兼容）
-
-    // 读取索引到内存
-    index_ = read_index(file_, index_region_offset_,
-                        entry_count_, index_interval_);
 }
 //析构定义
 SSTable::~SSTable() {
@@ -379,40 +441,44 @@ SSTable::SSTable(SSTable&& other) noexcept
     : filepath_(std::move(other.filepath_))
     , file_(std::move(other.file_))
     , entry_count_(other.entry_count_)
-    , index_interval_(other.index_interval_)
-    , index_(std::move(other.index_))
-    , index_region_offset_(other.index_region_offset_)
+    , block_size_(other.block_size_)
+    , block_index_(std::move(other.block_index_))
     , has_bloom_(other.has_bloom_)
     , bloom_num_hash_(other.bloom_num_hash_)
     , bloom_bitmap_(std::move(other.bloom_bitmap_))
 {
     other.entry_count_ = 0;
-    other.has_bloom_ = false;
+    other.has_bloom_   = false;
 }
 
 SSTable& SSTable::operator=(SSTable&& other) noexcept {
     if (this != &other) {
         if (file_.is_open()) file_.close();
-        filepath_           = std::move(other.filepath_);
-        file_               = std::move(other.file_);
-        entry_count_        = other.entry_count_;
-        index_interval_     = other.index_interval_;
-        index_              = std::move(other.index_);
-        index_region_offset_ = other.index_region_offset_;
-        has_bloom_          = other.has_bloom_;
-        bloom_num_hash_     = other.bloom_num_hash_;
-        bloom_bitmap_       = std::move(other.bloom_bitmap_);
-        other.entry_count_  = 0;
-        other.has_bloom_    = false;
+        filepath_       = std::move(other.filepath_);
+        file_           = std::move(other.file_);
+        entry_count_    = other.entry_count_;
+        block_size_     = other.block_size_;
+        block_index_    = std::move(other.block_index_);
+        has_bloom_      = other.has_bloom_;
+        bloom_num_hash_ = other.bloom_num_hash_;
+        bloom_bitmap_   = std::move(other.bloom_bitmap_);
+        other.entry_count_ = 0;
+        other.has_bloom_   = false;
     }
     return *this;
 }
 
 // ============================================================================
-// 查询
+// 查询（Block-based）
+//
+// 【查找流程】
+// 1. Bloom Filter 快速否定
+// 2. 在块索引中二分查找 → 找最后一个 min_key ≤ key 的块
+// 3. 检查 key 是否在 [min_key, max_key] 区间 → 不在则返回 false
+// 4. 块内顺序扫描 entry，直到找到 key 或超过 key
 // ============================================================================
 bool SSTable::get(const std::string& key, std::string& value) const {
-    if (!file_.is_open() || index_.empty()) {
+    if (!file_.is_open() || block_index_.empty()) {
         return false;
     }
 
@@ -421,30 +487,41 @@ bool SSTable::get(const std::string& key, std::string& value) const {
         return false;
     }
 
-    // 第一步：在索引中二分查找
-    // 找 ≤ key 的最大索引条目
-    // 【知识点】std::lower_bound 返回第一个 ≥ key 的位置
-    auto cmp = [](const IndexEntry& ie, const std::string& k) {
-        return ie.key < k;
+    // 第一步：在块索引中二分查找
+    // 找最后一个 min_key ≤ key 的块
+    // 【知识点】std::upper_bound 返回第一个 min_key > key 的位置
+    // 注意：upper_bound 的 comp 签名是 comp(value, element)，即 (key, block)
+    auto cmp = [](const std::string& k, const BlockMeta& bm) {
+        return k < bm.min_key;
     };
+    auto it = std::upper_bound(block_index_.begin(), block_index_.end(), key, cmp);
 
-    auto it = std::lower_bound(index_.begin(), index_.end(), key, cmp);
-
-    // 如果第一个就比 key 大，或者到了末尾
-    if (it != index_.begin()) {
-        --it;  // 退到 ≤ key 的位置
+    // 所有块的 min_key 都比 key 大
+    if (it == block_index_.begin()) {
+        return false;
     }
-    if (it->key > key) {
-        return false;  // 所有 key 都比目标大
+    --it;  // 退到最后一个 min_key ≤ key 的块
+
+    // 第二步：检查 key 是否在此块范围内
+    if (key > it->max_key) {
+        return false;  // key 落在块间隙中
     }
 
-    // 第二步：从索引指向的 data offset 开始顺序扫描
+    // 第三步：块内顺序扫描
+    // 跳到该块 entry 数据的起始位置
+    // 块布局：[min_key][max_key][num_entries(4B)][data_bytes(4B)][entries...]
     file_.clear();  // 清除可能的 EOF 标志
-    file_.seekg(it->data_offset);
+    file_.seekg(it->offset);
+    read_string(file_);   // 跳过 min_key
+    read_string(file_);   // 跳过 max_key
+    read_uint32(file_);   // 跳过 num_entries
+    read_uint32(file_);   // 跳过 data_bytes
 
     std::string cur_key, cur_val;
-    int remaining = static_cast<int>(index_interval_) + 1;  // 最多扫描这么多条
-    while (remaining-- > 0 && read_entry(file_, cur_key, cur_val)) {
+    for (uint32_t i = 0; i < it->num_entries; ++i) {
+        if (!read_entry(file_, cur_key, cur_val)) {
+            break;
+        }
         if (cur_key == key) {
             value = cur_val;
             return true;
@@ -468,40 +545,72 @@ bool SSTable::maybe_contains(const std::string& key) const {
 }
 
 // ============================================================================
-// 迭代器 — 从头顺序读取所有条目
+// 迭代器 — 跨块顺序遍历所有条目
 // ============================================================================
 struct SSTable::Iterator::Impl {
     std::ifstream file;
-    uint32_t remaining;
+    uint32_t block_idx;         // 当前块在 block_index 中的索引
+    uint32_t entries_left;      // 当前块还剩多少条未读
+    uint32_t total_blocks;
     std::string current_key;
     std::string current_value;
     bool valid_flag;
+    std::vector<BlockMeta> block_index;
 
-    Impl(const std::string& path, uint32_t count)
-        : remaining(count), valid_flag(false) {
+    Impl(const std::string& path, const std::vector<BlockMeta>& blk_idx)
+        : block_idx(0), entries_left(0)
+        , total_blocks(static_cast<uint32_t>(blk_idx.size()))
+        , valid_flag(false), block_index(blk_idx)
+    {
         file.open(path, std::ios::binary);
-        if (file.is_open()) {
-            // 跳过 header，定位到 Data Region 起点
-            file.seekg(SSTable::HEADER_SIZE);
-            // 预读第一条条目
-            advance();
-        }
+        if (!file.is_open() || block_index.empty()) return;
+
+        // 定位到第一个块的 entry 数据起点
+        seek_to_block_entries(0);
+        // 预读第一条条目
+        advance();
+    }
+
+    // 将文件指针定位到指定块的 entry 数据起始处
+    void seek_to_block_entries(uint32_t bi) {
+        const auto& bm = block_index[bi];
+        file.seekg(bm.offset);
+        read_string(file);    // 跳过 min_key
+        read_string(file);    // 跳过 max_key
+        read_uint32(file);    // 跳过 num_entries
+        read_uint32(file);    // 跳过 data_bytes
+        entries_left = bm.num_entries;
+        block_idx = bi;
     }
 
     // 读取下一条 key-value 到 current_key / current_value
     void advance() {
-        if (remaining == 0 || !file.is_open() || file.eof() || file.peek() == EOF) {
-            valid_flag = false;
-            return;
+        while (true) {
+            // 当前块还有条目 → 读取下一条
+            if (entries_left > 0) {
+                if (!file.is_open() || file.eof() || file.peek() == EOF) {
+                    valid_flag = false;
+                    return;
+                }
+                current_key   = read_string(file);
+                current_value = read_string(file);
+                if (file.fail()) {
+                    valid_flag = false;
+                    return;
+                }
+                --entries_left;
+                valid_flag = true;
+                return;
+            }
+
+            // 当前块耗尽 → 跳到下一个块
+            ++block_idx;
+            if (block_idx >= total_blocks) {
+                valid_flag = false;
+                return;
+            }
+            seek_to_block_entries(block_idx);
         }
-        current_key   = read_string(file);
-        current_value = read_string(file);
-        if (file.fail()) {
-            valid_flag = false;
-            return;
-        }
-        valid_flag = true;
-        --remaining;
     }
 };
 
@@ -531,7 +640,7 @@ std::string SSTable::Iterator::value() const {
 }
 
 SSTable::Iterator SSTable::begin() const {
-    auto impl = std::make_unique<Iterator::Impl>(filepath_, entry_count_);
+    auto impl = std::make_unique<Iterator::Impl>(filepath_, block_index_);
     return Iterator(std::move(impl));
 }
 
