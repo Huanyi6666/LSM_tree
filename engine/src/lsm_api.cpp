@@ -100,4 +100,70 @@ LSM_API void lsm_flush(lsm_db_t* db) {
     }
 }
 
+// ============================================================================
+// 范围查询 — 扫描迭代器
+// ============================================================================
+struct lsm_scan_t {
+    lsm::LSMTree::Iterator iter;
+    bool exhausted;
+
+    lsm_scan_t(lsm::LSMTree::Iterator it)
+        : iter(std::move(it)), exhausted(false) {}
+};
+
+LSM_API lsm_scan_t* lsm_scan_begin(lsm_db_t* db, const char* start_key) {
+    if (!db) return nullptr;
+    try {
+        std::string start = start_key ? start_key : "";
+        auto it = db->tree.scan(start);
+        auto* scan = new lsm_scan_t(std::move(it));
+        if (!scan->iter.valid()) {
+            scan->exhausted = true;
+        }
+        return scan;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+LSM_API int lsm_scan_next(lsm_scan_t* scan,
+                          char* key_buf, size_t key_buf_size,
+                          char* val_buf, size_t val_buf_size) {
+    if (!scan || !key_buf || !val_buf
+        || key_buf_size == 0 || val_buf_size == 0) {
+        return LSM_ERROR;
+    }
+    if (scan->exhausted) {
+        return LSM_NOTFOUND;
+    }
+
+    try {
+        // 复制当前条目的 key 和 value
+        const std::string& k = scan->iter.key();
+        const std::string& v = scan->iter.value();
+
+        size_t k_copy = (k.size() < key_buf_size - 1) ? k.size() : key_buf_size - 1;
+        size_t v_copy = (v.size() < val_buf_size - 1) ? v.size() : val_buf_size - 1;
+
+        std::memcpy(key_buf, k.data(), k_copy);
+        key_buf[k_copy] = '\0';
+        std::memcpy(val_buf, v.data(), v_copy);
+        val_buf[v_copy] = '\0';
+
+        // 推进到下一条
+        scan->iter.next();
+        if (!scan->iter.valid()) {
+            scan->exhausted = true;
+        }
+
+        return LSM_OK;
+    } catch (...) {
+        return LSM_ERROR;
+    }
+}
+
+LSM_API void lsm_scan_end(lsm_scan_t* scan) {
+    delete scan;
+}
+
 } // extern "C"

@@ -59,6 +59,7 @@ public:
 
         bool valid() const;
         void next();
+        void seek(const std::string& key);  // 定位到第一个 ≥ key 的条目
         std::string key() const;
         std::string value() const;
     private:

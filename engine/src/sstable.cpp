@@ -583,6 +583,75 @@ struct SSTable::Iterator::Impl {
         block_idx = bi;
     }
 
+    // 定位到第一个 ≥ target 的条目（O(log n) 定位块 + 块内扫描）
+    void seek(const std::string& target) {
+        if (block_index.empty()) {
+            valid_flag = false;
+            return;
+        }
+
+        // 第一步：块索引二分查找
+        // 找到key会存在的所有block
+        auto cmp = [](const std::string& k, const BlockMeta& bm) {
+            return k < bm.min_key;
+        };
+        //找到其中第一个min_key>=key的block
+        auto blk_it = std::upper_bound(block_index.begin(), block_index.end(), target, cmp);
+
+        uint32_t start_block;
+        if (blk_it == block_index.begin()) {
+            // 如果这个Block前没有任何Block，则从这个block开始查询
+            start_block = 0;
+        } else {
+            //如果这个Block前有Block则从它前一个block开始查询，防止出现键漏在中间的情况
+            --blk_it;
+            if (target > blk_it->max_key) {
+                // target 落在块间隙中，前进到下一个块
+                start_block = static_cast<uint32_t>(blk_it - block_index.begin()) + 1;
+            } else {
+                start_block = static_cast<uint32_t>(blk_it - block_index.begin());
+            }
+        }
+
+        if (start_block >= total_blocks) {
+            valid_flag = false;
+            return;
+        }
+
+        // 经过上面的操作已经确定了key存在的block，接下来进行block内查询
+        seek_to_block_entries(start_block);
+
+        // 第三步：块内顺序扫描，找到第一个 ≥target 的 entry
+        while (true) {
+            if (entries_left > 0) {
+                if (!file.is_open() || file.eof() || file.peek() == EOF) {
+                    valid_flag = false;
+                    return;
+                }
+                current_key   = read_string(file);
+                current_value = read_string(file);
+                if (file.fail()) {
+                    valid_flag = false;
+                    return;
+                }
+                --entries_left;
+
+                if (current_key >= target) {
+                    valid_flag = true;
+                    return;
+                }
+            } else {
+                // 当前块耗尽，跳到下一个块
+                ++block_idx;
+                if (block_idx >= total_blocks) {
+                    valid_flag = false;
+                    return;
+                }
+                seek_to_block_entries(block_idx);
+            }
+        }
+    }
+
     // 读取下一条 key-value 到 current_key / current_value
     void advance() {
         while (true) {
@@ -629,6 +698,10 @@ bool SSTable::Iterator::valid() const {
 
 void SSTable::Iterator::next() {
     if (impl_) impl_->advance();
+}
+
+void SSTable::Iterator::seek(const std::string& key) {
+    if (impl_) impl_->seek(key);
 }
 
 std::string SSTable::Iterator::key() const {

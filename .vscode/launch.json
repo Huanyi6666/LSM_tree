@@ -85,6 +85,23 @@
                 { "text": "-enable-pretty-printing", "ignoreFailures": true }
             ],
             "preLaunchTask": "build wal test"
+        },
+        {
+            "name": "Debug Scan Test",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/engine/tests/test_scan.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/engine",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "D:/Tool/mingw64/bin/gdb.exe",
+            "setupCommands": [
+                { "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "build scan test"
         }
     ]
 }

@@ -67,6 +67,26 @@ LSM_API int lsm_remove(lsm_db_t* db, const char* key);
 // 强制刷盘
 LSM_API void lsm_flush(lsm_db_t* db);
 
+// ---- 范围查询 ----
+
+// 不透明句柄 — 范围扫描迭代器
+typedef struct lsm_scan_t lsm_scan_t;
+
+// 创建范围扫描迭代器，定位到第一个 ≥ start_key 的条目
+// start_key 为空字符串则从头开始
+LSM_API lsm_scan_t* lsm_scan_begin(lsm_db_t* db, const char* start_key);
+
+// 获取当前条目并推进到下一个
+// key_buf / val_buf: 调用者提供的缓冲区
+// 返回: LSM_OK 成功（key/value 已写入缓冲区）
+//       LSM_NOTFOUND 遍历结束（无更多条目）
+LSM_API int lsm_scan_next(lsm_scan_t* iter,
+                          char* key_buf, size_t key_buf_size,
+                          char* val_buf, size_t val_buf_size);
+
+// 释放扫描迭代器
+LSM_API void lsm_scan_end(lsm_scan_t* iter);
+
 #ifdef __cplusplus
 }
 #endif

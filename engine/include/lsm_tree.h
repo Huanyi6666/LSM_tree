@@ -65,6 +65,13 @@ public:
     // 返回合并后的 SSTable 数量（0 或 1）
     size_t compact();
 
+    // ---- 范围查询 ----
+    // 返回一个迭代器，定位到第一个 ≥ start_key 的条目
+    // start_key 为空字符串则从第一条开始遍历
+    // 迭代器内部合并 MemTable + 所有 SSTable，自动去重并跳过墓碑
+    class Iterator;
+    Iterator scan(const std::string& start_key = "") const;
+
     // 获取当前 SSTable 数量（用于调试/测试）
     size_t sstable_count() const { return sstables_.size(); }
 
@@ -84,6 +91,30 @@ private:
     std::vector<std::unique_ptr<SSTable>> sstables_;
 
     int sstable_seq_;   // 自增序号，用来生成不重名文件
+};
+
+// ============================================================================
+// LSMTree::Iterator — 范围查询迭代器
+//
+// 内部合并 MemTable 与所有 SSTable，按 key 有序遍历，
+// 同 key 取最新版本，自动跳过墓碑。
+// ============================================================================
+class LSMTree::Iterator {
+public:
+    Iterator();
+    ~Iterator();
+    Iterator(Iterator&&) noexcept;
+    Iterator& operator=(Iterator&&) noexcept;
+
+    bool valid() const;
+    void next();
+    std::string key() const;
+    std::string value() const;
+private:
+    friend class LSMTree;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    explicit Iterator(std::unique_ptr<Impl> impl);
 };
 
 } // namespace lsm

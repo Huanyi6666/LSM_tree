@@ -74,6 +74,8 @@ public:
         void next();
         const K& key() const;
         const V& value() const;
+        // 定位到第一个 ≥ key 的节点（O(log n)）
+        void seek(const K& key);
     private:
         const SkipList* list_;
         Node* current_;
@@ -284,6 +286,12 @@ void SkipList<K, V>::Iterator::next() {
     if (current_ != nullptr) {
         current_ = current_->forward[0];  // 沿第 0 层前进
     }
+}
+
+template <typename K, typename V>
+void SkipList<K, V>::Iterator::seek(const K& key) {
+    // 利用 SkipList 的查找能力，O(log n) 定位到第一个 ≥key 的节点
+    current_ = list_->find_greater_or_equal(key, nullptr);
 }
 
 template <typename K, typename V>

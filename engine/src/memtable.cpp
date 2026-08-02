@@ -49,6 +49,10 @@ void MemTable::Iterator::next() {
     if (impl_) impl_->it.next();
 }
 
+void MemTable::Iterator::seek(const std::string& key) {
+    if (impl_) impl_->it.seek(key);
+}
+
 std::string MemTable::Iterator::key() const {
     return impl_ ? impl_->it.key() : std::string{};
 }

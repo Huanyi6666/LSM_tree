@@ -40,6 +40,118 @@ private:
 };
 
 // ============================================================================
+// RangeScan 合并迭代器 — 合并 MemTable + 多个 SSTable 的 K+1 路归并
+//
+// 【归并逻辑】
+// source 0 = MemTable（最新数据）
+// source 1..N = SSTable（从新到旧）
+// 每轮找出全局最小 key，取最新版本（source 索引最小 = 最新），
+// 跳过墓碑，推进所有拥有此 key 的 source。
+// ============================================================================
+struct LSMTree::Iterator::Impl {
+    MemTable::Iterator mem_iter;
+    std::vector<SSTable::Iterator> sst_iters;
+    std::string current_key;
+    std::string current_value;
+    bool valid_flag;
+
+    Impl(const MemTable& mem, const std::vector<std::unique_ptr<SSTable>>& ssts,
+         const std::string& start_key)
+        : valid_flag(false)
+    {
+        // 创建 MemTable 迭代器并 seek
+        mem_iter = mem.begin();
+        if (!start_key.empty()) {
+            mem_iter.seek(start_key);
+        }
+
+        // 为每个 SSTable 创建迭代器并 seek
+        for (const auto& sst : ssts) {
+            auto it = sst->begin();
+            if (!start_key.empty()) {
+                it.seek(start_key);
+            }
+            sst_iters.push_back(std::move(it));
+        }
+
+        // 预读第一条有效条目
+        advance();
+    }
+
+    void advance() {
+        while (true) {
+            // 第一步：在所有有效 source 中找 key 最小的
+            // source 0 = MemTable, source 1..N = SSTables
+            int min_src = -1;
+            std::string min_key;
+            
+            // 检查 MemTable（source 0）
+            if (mem_iter.valid()) {
+                min_src = 0;
+                min_key = mem_iter.key();
+            }
+
+            // 检查各个 SSTable（source 1..N）
+            for (size_t i = 0; i < sst_iters.size(); ++i) {
+                if (sst_iters[i].valid()) {
+                    if (min_src == -1 || sst_iters[i].key() < min_key) {
+                        min_src = static_cast<int>(i) + 1;  // source = i+1
+                        min_key = sst_iters[i].key();
+                    }
+                }
+            }
+
+            // 没有有效 source → 遍历结束
+            if (min_src == -1) {
+                valid_flag = false;
+                return;
+            }
+
+            // 第二步：检查有没有更新的 source（索引更小）也包含同一个 key
+            int newest_src = min_src;
+            if (min_src > 0 && mem_iter.valid() && mem_iter.key() == min_key) {
+                newest_src = 0;
+            }
+            // 仅在 min_src > 1 时检查前面的 SSTable
+            for (int i = 0; min_src > 0 && i < min_src - 1; ++i) {
+                if (sst_iters[i].valid() && sst_iters[i].key() == min_key) {
+                    newest_src = i + 1;
+                    break;
+                }
+            }
+
+            // 第三步：读取最新版本的值
+            std::string val;
+            if (newest_src == 0) {
+                val = mem_iter.value();
+            } else {
+                val = sst_iters[newest_src - 1].value();
+            }
+
+            // 第四步：推进所有拥有这个 key 的 source
+            if (mem_iter.valid() && mem_iter.key() == min_key) {
+                mem_iter.next();
+            }
+            for (auto& it : sst_iters) {
+                if (it.valid() && it.key() == min_key) {
+                    it.next();
+                }
+            }
+
+            // 第五步：跳过墓碑
+            if (val == TOMBSTONE) {
+                continue;
+            }
+
+            current_key   = min_key;
+            current_value = val;
+            valid_flag = true;
+            return;
+        }
+    }
+};
+
+// ============================================================================
 // Compaction 合并迭代器 — K 路归并多个 SSTable 的有序条目
 //
 // 【归并逻辑】
@@ -444,6 +556,42 @@ size_t LSMTree::compact() {
     sstables_.push_back(std::move(compacted));
 
     return sstables_.size();
+}
+
+// ============================================================================
+// RangeScan Iterator — PIMPL 方法转发
+// ============================================================================
+LSMTree::Iterator::Iterator() : impl_(nullptr) {}
+LSMTree::Iterator::Iterator(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+LSMTree::Iterator::~Iterator() = default;
+LSMTree::Iterator::Iterator(Iterator&&) noexcept = default;
+LSMTree::Iterator& LSMTree::Iterator::operator=(Iterator&&) noexcept = default;
+
+bool LSMTree::Iterator::valid() const {
+    return impl_ && impl_->valid_flag;
+}
+
+void LSMTree::Iterator::next() {
+    if (impl_) impl_->advance();
+}
+
+std::string LSMTree::Iterator::key() const {
+    return impl_ ? impl_->current_key : std::string{};
+}
+
+std::string LSMTree::Iterator::value() const {
+    return impl_ ? impl_->current_value : std::string{};
+}
+
+// ============================================================================
+// 范围查询 — 创建合并 MemTable + SSTable 的迭代器
+// ============================================================================
+LSMTree::Iterator LSMTree::scan(const std::string& start_key) const {
+    auto impl = std::make_unique<Iterator::Impl>(
+        *memtable_, sstables_, start_key
+    );
+    return Iterator(std::move(impl));
 }
 
 } // namespace lsm
