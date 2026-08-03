@@ -2,9 +2,16 @@
 #include "wal.h"
 
 #include <cstdint>
-#include <cstdio>     // std::remove
+#include <cstdio>     // std::remove, std::fopen, std::fwrite, std::fflush
 #include <cstring>
+#include <fstream>    // std::ifstream（replay 读取用）
 #include <iostream>
+
+#ifdef _WIN32
+#include <io.h>       // _commit, _fileno (Windows)
+#else
+#include <unistd.h>   // fsync, fileno (POSIX)
+#endif
 
 namespace lsm {
 
@@ -13,13 +20,13 @@ namespace lsm {
 // 这里独立实现一份，避免 WAL 和 SSTable 互相依赖
 // ============================================================================
 
-static void write_uint32(std::ofstream& out, uint32_t val) {
+static void write_uint32(std::FILE* out, uint32_t val) {
     uint8_t buf[4];
     buf[0] = val & 0xFF;
     buf[1] = (val >> 8) & 0xFF;
     buf[2] = (val >> 16) & 0xFF;
     buf[3] = (val >> 24) & 0xFF;
-    out.write(reinterpret_cast<const char*>(buf), 4);
+    std::fwrite(buf, 1, 4, out);
 }
 
 static uint32_t read_uint32(std::ifstream& in) {
@@ -28,9 +35,9 @@ static uint32_t read_uint32(std::ifstream& in) {
     return buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
 }
 
-static void write_string(std::ofstream& out, const std::string& s) {
+static void write_string(std::FILE* out, const std::string& s) {
     write_uint32(out, static_cast<uint32_t>(s.size()));
-    out.write(s.data(), s.size());
+    std::fwrite(s.data(), 1, s.size(), out);
 }
 
 static std::string read_string(std::ifstream& in) {
@@ -43,11 +50,12 @@ static std::string read_string(std::ifstream& in) {
 // ============================================================================
 // 构造 / 析构
 // ============================================================================
-WAL::WAL() : record_count_(0) {}
+WAL::WAL() : file_(nullptr), record_count_(0) {}
 
 WAL::~WAL() {
-    if (file_.is_open()) {
-        file_.close();
+    if (file_) {
+        std::fclose(file_);
+        file_ = nullptr;
     }
 }
 
@@ -59,13 +67,23 @@ bool WAL::open(const std::string& filepath) {
     filepath_ = filepath;
     record_count_ = 0;
 
-    // 【知识点】std::ios::app — 每次写操作自动定位到文件末尾
-    // 这样即使文件已存在（崩溃残留），新写入也追加在后面
+    // 打开前先关闭旧句柄（如果有）
+    if (file_) {
+        std::fclose(file_);
+        file_ = nullptr;
+    }
+
+    // 【知识点】"ab" — append + binary
+    // - a: 追加模式，每次写操作自动定位到文件末尾
+    // - b: 二进制模式，不做 \n → \r\n 转换（和原来的 std::ios::binary 一致）
     //
-    // 但更好的做法是先 trunc（截断），确保不会混入上次崩溃的残留数据
-    // 因为我们在 flush 后才清 WAL，正常情况下打开时文件应该是空的
-    file_.open(filepath_, std::ios::binary | std::ios::app);
-    if (!file_.is_open()) {
+    // 为什么用追加而不是截断（trunc）？
+    // 如果文件已存在（上次崩溃残留），追加模式不会清空它。
+    // 崩溃恢复时：先 replay 读出全部旧记录 → 再 open 追加新记录，
+    // 下次崩溃再 replay 时从头读，新旧记录一起恢复 —— 重放是幂等的，不会出错。
+    // 反过来如果用 trunc，一旦恢复过程中崩溃，旧记录就全没了，数据反而丢失。
+    file_ = std::fopen(filepath_.c_str(), "ab");
+    if (!file_) {
         return false;
     }
     return true;
@@ -75,7 +93,7 @@ bool WAL::open(const std::string& filepath) {
 // 追加记录
 // ============================================================================
 bool WAL::append(const std::string& key, const std::string& value) {
-    if (!file_.is_open()) {
+    if (!file_) {
         return false;
     }
 
@@ -84,7 +102,14 @@ bool WAL::append(const std::string& key, const std::string& value) {
     write_string(file_, value);
     ++record_count_;
     //这里wal是顺序排列，因为上述的存储结构使得其不能加快读取效率，但因为这是WAL结构所以没太大影响
-    if (file_.fail()) {
+
+    // 【知识点】每次写完后 fflush
+    // stdio 默认会在内存里攒一批数据再一次性交给操作系统（缓冲）。
+    // 如果不 fflush，记录可能一直躺在 C 缓冲区里，进程一崩溃就没了。
+    // fflush 把它推进"操作系统页缓存"（page cache），
+    // 这样进程崩溃（不是断电）后，重放 WAL 还能找回这些记录。
+    // 真正落盘（防断电）由 sync() 里的 fsync 负责。
+    if (std::fflush(file_) != 0) {
         return false;
     }
     return true;
@@ -94,13 +119,29 @@ bool WAL::append(const std::string& key, const std::string& value) {
 // 强制同步到磁盘
 // ============================================================================
 void WAL::sync() {
-    if (file_.is_open()) {
-        // 【知识点】flush() 只是把 C++ 缓冲区的数据交给操作系统，
-        // 但不保证操作系统立刻写入物理磁盘。
-        // 真正的 fsync 需要 OS 级别的系统调用 — 这里先做 flush，
-        // 后续版本可以加上平台相关的 fsync
-        file_.flush();
+    if (!file_) {
+        return;
     }
+
+    // 【知识点】数据从"应用程序"到"物理磁盘"，要穿过三层缓冲：
+    //
+    //   应用程序 (stdio 缓冲)      ← 这里的 fwrite 只写到这层
+    //      ↓ fflush()
+    //   操作系统页缓存 (page cache) ← 断电会丢
+    //      ↓ fsync() / _commit()
+    //   物理磁盘                   ← 这才是"持久化"
+    //
+    // 以前只做 flush()，只走到第二层：进程崩溃数据还在，
+    // 但一断电，页缓存里的数据照样丢。
+    // 所以真正的 fsync 必须用操作系统系统调用：
+    //   - Windows: _commit()   （把文件缓冲刷到磁盘）
+    //   - POSIX:   fsync()     （同步文件数据 + 元数据到磁盘）
+    std::fflush(file_);
+#ifdef _WIN32
+    _commit(_fileno(file_));
+#else
+    fsync(fileno(file_));
+#endif
 }
 
 // ============================================================================
@@ -137,8 +178,9 @@ int WAL::replay(const std::string& filepath,
 // 清理
 // ============================================================================
 void WAL::close_and_clear() {
-    if (file_.is_open()) {
-        file_.close();
+    if (file_) {
+        std::fclose(file_);
+        file_ = nullptr;
     }
     if (!filepath_.empty()) {
         std::remove(filepath_.c_str());

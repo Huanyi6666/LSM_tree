@@ -401,14 +401,14 @@ void LSMTree::flush_memtable() {
     // 3. 新 SSTable 插入列表最前面（最新）
     sstables_.insert(sstables_.begin(), std::move(sstable));
 
-    // flush之后要做的就是同步wal，把旧的wal同步，再创建新的wal
-
-    // 4. WAL 使命完成 — 旧 MemTable 数据已安全写入 SSTable
-    //    先同步到磁盘确保 WAL 在物理介质上，然后删除
-    wal_->sync();
+    // 4. WAL 使命完成 — 旧 MemTable 数据已安全写入并 fsync 进 SSTable
+    //    注意：这里不需要再 wal_->sync() 了
+    //    - 上一步 SSTable::build 内部已经 fsync 过，旧数据真正落盘
+    //    - 而这个 WAL 文件马上就要被删掉，sync 一个即将删除的文件毫无意义
+    //    正确且唯一的持久化顺序是：先 fsync SSTable → 再删 WAL
     wal_->close_and_clear();
     // 立即重新打开 WAL，为新的 MemTable 做准备
-    //这里的操作是删除wal再重新创建，因为前面已经把wal sync保存了
+    //这里的操作是删除wal再重新创建，因为旧数据已经安全落入SSTable了
     std::string wal_path = data_dir_ + "/wal.log";
     wal_->open(wal_path);
 }
@@ -422,6 +422,14 @@ void LSMTree::put(const std::string& key, const std::string& value) {
     // WAL 里没这条记录 → 重启后数据丢失
     wal_->append(key, value);
     memtable_->put(key, value);
+
+    // 【为什么这里不 fsync？】
+    // 如果每条 put 都等 fsync，等于每写一条就要等磁盘刷一次（毫秒级），
+    // 写入吞吐会掉到极低。真实数据库用 group commit（攒一批一起 fsync）折中。
+    // 本引擎的选择：
+    //   - append 时已 fflush → 记录进了操作系统页缓存 → 进程崩溃不丢
+    //   - 真正落盘由 flush 时 SSTable 的 fsync 承担 → 持久化粒度 = "一次 flush"
+    // 想更严格的话，把 wal_->sync() 加到这里即可，代价是每次 put 都等磁盘。
 
     // 如果 MemTable 满了，触发刷盘
     if (memtable_->is_full()) {

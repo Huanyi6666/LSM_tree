@@ -1,6 +1,6 @@
 #pragma once
 
-#include <fstream>
+#include <cstdio>   // std::FILE
 #include <functional>
 #include <string>
 
@@ -75,7 +75,11 @@ public:
     bool has_data() const;
 
 private:
-    std::ofstream file_;
+    // 为什么用 C 的 FILE* 而不是 std::ofstream？
+    // 因为 fsync 需要操作"文件描述符"（fd），而 std::ofstream 不暴露 fd，
+    // 只能做到 flush()（把 C++ 缓冲交给操作系统），无法强制数据落到磁盘。
+    // 用 FILE* 就能通过 fileno()/_fileno() 拿到 fd，再调用 fsync/_commit。
+    std::FILE* file_;
     std::string filepath_;
     size_t record_count_;   // 已写入的记录数
 };

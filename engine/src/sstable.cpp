@@ -6,6 +6,12 @@
 #include <iostream>
 #include <memory>
 
+#ifdef _WIN32
+#include <io.h>       // _commit, _fileno (Windows)
+#else
+#include <unistd.h>   // fsync, fileno (POSIX)
+#endif
+
 namespace lsm {
 
 // ============================================================================
@@ -349,6 +355,44 @@ static bool read_block_verify(std::ifstream& in, uint64_t offset,
 }
 
 // ============================================================================
+// fsync 工具 — 把文件数据强制刷到物理磁盘
+//
+// 【为什么要重新打开文件？】
+// 构建时用的 std::ofstream 不暴露底层文件描述符（fd），
+// 而 fsync 必须要 fd，所以写完关闭后用 C 的 fopen 重新打开再同步。
+//
+// 【为什么在 build 里就要 fsync？】
+// 这是"先刷 SSTable、再删 WAL"持久化顺序的关键一步：
+// 只有 SSTable 真正落盘了，WAL 里的旧数据才算安全转移完成，
+// 此时删掉 WAL 才不会造成数据丢失。
+// ============================================================================
+static void fsync_file(const std::string& path) {
+    // "r+b" = 可读可写，不创建、不截断（文件刚写完，一定存在）
+    std::FILE* fp = std::fopen(path.c_str(), "r+b");
+    if (!fp) {
+        throw std::runtime_error("Cannot reopen file for fsync: " + path);
+    }
+
+    // 【知识点】系统调用必须检查返回值
+    // fsync/_commit 失败 = 数据并没有真正落盘，
+    // 但我们却以为它落盘了 → 之后删除 WAL 就会造成数据丢失。
+    // 所以宁可抛异常中断 flush，也不能静默假装成功。
+    // （与 CRC 校验同一哲学：出错就报，绝不返回"看起来对"的数据）
+#ifdef _WIN32
+    if (_commit(_fileno(fp)) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fsync (_commit) failed: " + path);
+    }
+#else
+    if (fsync(fileno(fp)) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fsync failed: " + path);
+    }
+#endif
+    std::fclose(fp);
+}
+
+// ============================================================================
 // 核心：构建 SSTable
 // ============================================================================
 SSTable SSTable::build(const std::string& filepath,
@@ -505,6 +549,14 @@ SSTable SSTable::build(const std::string& filepath,
     write_header(out, hdr);
 
     out.close();
+
+    // 【知识点】fsync — 数据真正落到物理磁盘
+    // 刚才的所有写入可能还在操作系统页缓存（page cache）里，
+    // 断电/崩溃时这部分数据会丢失。
+    // 这里强制内核把文件的脏页刷到磁盘，保证 SSTable 持久化。
+    // 这一步是"先刷 SSTable 再删 WAL"的前提：
+    // 只有确认数据已落盘，才能安全删除保护它的 WAL。
+    fsync_file(filepath);
 
     // 返回可读的 SSTable
     SSTable table(filepath);
