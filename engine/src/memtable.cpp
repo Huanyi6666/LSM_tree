@@ -1,16 +1,12 @@
-// MemTable 实现 — 使用 PIMPL 隐藏 SkipList 模板细节
+// MemTable将具体实现封装在.cpp而不是头文件中
 #include "memtable.h"
 #include "skiplist.h"
 
 namespace lsm {
 
 // ============================================================================
-// Impl — 真正的实现藏在 .cpp 中
-//
 // 【PIMPL 解决了什么问题？】
-// 如果 MemTable 直接持有 SkipList<std::string, std::string> 成员，
-// 那所有 include memtable.h 的人都会被迫拉进整个 skiplist.h 和它的模板实例化。
-// 编译慢、ABI 不稳定、重构难。PIMPL 用一个前向声明的指针隔断了这个链。
+// 1.相比普通封装，PIMPL直接隐藏了整个数据结构，防止外界看到任何有关IMPL的成员变量
 // ============================================================================
 struct MemTable::Impl {
     SkipList<std::string, std::string> skiplist;

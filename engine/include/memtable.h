@@ -5,18 +5,13 @@
 #include <cstddef>
 
 // ============================================================================
-// MemTable — 内存中的写缓冲区
+// MemTable — 内存中暂存的数据表单
 //
-// 【工作原理】
-// 1. 所有写入先到这里（所以叫"写缓冲区"）
+// 1. 所有写入先到这里
 // 2. 底层用 SkipList 维护有序键值对
 // 3. 满了（超过内存上限）就冻结，然后刷到磁盘上的 SSTable
-// 4. 删除操作不真正删除，而是写入一个"墓碑"标记 — LSM-tree 的经典做法
+// 4. 删除操作写入一个"墓碑"标记
 //
-// 【为什么删除不是真删除？】
-// 假如同一个 key 在旧 SSTable 中也有值，真删了 MemTable 中的记录
-// → 查询时会穿透到旧 SSTable，返回旧值（错误！）
-// 所以删除 = 写一个墓碑，墓碑在查询时被解释为"此 key 已删除"
 // ============================================================================
 
 namespace lsm {
@@ -27,8 +22,8 @@ constexpr const char* TOMBSTONE = "\x01__TOMBSTONE__\x01";
 
 class MemTable {
 public:
-    // memory_limit: 内存上限（字节），超过后 is_full() 返回 true
-    explicit MemTable(size_t memory_limit = 4 * 1024 * 1024);  // 默认 4MB
+    // memory_limit: 内存上限（字节），超过后 is_full() 返回 true 供 flush 判断使用
+    explicit MemTable(size_t memory_limit = 4 * 1024 * 1024);  // 这里默认4MB
     ~MemTable();
 
     // ---- 写操作 ----
