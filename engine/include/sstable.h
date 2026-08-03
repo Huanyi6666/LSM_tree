@@ -9,11 +9,11 @@
 // ============================================================================
 // SSTable — Sorted String Table（不可变的磁盘排序文件）
 //
-// 【文件格式 v2 — Block-based + Bloom Filter】
+// 【文件格式 v3 — Block-based + Bloom Filter + CRC 校验】
 //
 // ┌──────────────────────────────┐
 // │  Header (定长 40B)            │
-// │  magic(8) | version(4)=2     │
+// │  magic(8) | version(4)=3     │
 // │  entry_count(4)               │  全部条目总数
 // │  block_size(4)                │  每块目标字节数（默认 4096）
 // │  reserved[0..7] = blk_idx_off│  块索引区起始位置
@@ -26,6 +26,7 @@
 // │  [num_entries(4)]            │  块内条目数
 // │  [data_bytes(4)]             │  块内 entry 数据总字节数
 // │  [entry 0][entry 1]...       │  key_len|key|val_len|value...
+// │  [crc32(4)]                  │  ← 整个块的校验和（v3 新增）
 // ├──────────────────────────────┤
 // │  Block 1...                  │
 // ├──────────────────────────────┤
@@ -42,11 +43,12 @@
 // 1. Bloom Filter → 是否存在？否 → 直接返回 false
 // 2. 块索引二分查找 → 定位到可能包含 key 的块
 // 3. 读块头 → 检查 key 是否在 [min_key, max_key] 范围内
-// 4. 块内顺序扫描 → 找到 key 或超过 max_key
+// 4. 校验 CRC-32 → 数据损坏立刻抛异常（不返回错误数据）
+// 5. 块内顺序扫描 → 找到 key 或超过 max_key
 //
-// 【相比 v1 扁平格式的优势】
-// - 每块有 min/max key：二分定位后最多扫一个块（~4KB），不会跨块扫描
-// - 数据组织更紧凑，适合大 SSTable
+// 【v3 相比 v2 的改进】
+// - 每个块尾部追加 CRC-32 校验和，读取时验证，检测磁盘静默损坏
+// - CRC 覆盖块头 + 所有条目，任何字节翻转都会被捕获
 // ============================================================================
 
 namespace lsm {
@@ -93,7 +95,7 @@ public:
 private:
     // ---- 文件格式常量 ----
     static constexpr uint64_t MAGIC = 0x4C425453534D534CULL;  // "LSMSSTBL"
-    static constexpr uint32_t VERSION = 2;   // v2: block-based format
+    static constexpr uint32_t VERSION = 3;   // v3: block-based + CRC checksum
     static constexpr size_t HEADER_SIZE = 40;
 
     // 头部结构
@@ -173,5 +175,13 @@ private:
     std::unique_ptr<Impl> impl_;
     explicit Iterator(std::unique_ptr<Impl> impl);
 };
+
+// ============================================================================
+// CRC-32 校验工具（IEEE 802.3 标准，zlib 同款）
+//
+// 供 SSTable 块级完整性校验使用，也方便测试直接验证正确性。
+// 标准测试向量：crc32_checksum("123456789", 9) == 0xCBF43926
+// ============================================================================
+uint32_t crc32_checksum(const void* data, size_t len);
 
 } // namespace lsm

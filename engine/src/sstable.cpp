@@ -135,6 +135,95 @@ static bool bloom_check(const std::string& key, uint32_t num_hashes,
 }
 
 // ============================================================================
+// CRC-32 校验和（IEEE 802.3 标准）
+//
+// 【为什么用 CRC-32？】
+// 磁盘可能发生"静默损坏"——位翻转、坏扇区等，文件读起来"正常"但数据是错的。
+// 给每个块附加一个校验和，读取时重新计算并比对，不匹配 = 数据已损坏。
+//
+// 【原理】
+// CRC = Cyclic Redundancy Check（循环冗余校验）。
+// 把数据看成一个大数，除以一个固定的"生成多项式"，余数就是校验和。
+// 实现上常用"查表法"：预先算好 256 个多项式余数，每字节一次查表，速度快。
+// 这里用的是标准多项式 0xEDB88320（reflected 形式）。
+//
+// 【标准测试向量】
+// crc32("123456789") == 0xCBF43926，这是全世界统一的校准值。
+// ============================================================================
+
+// 生成/返回 256 项 CRC 查找表（首次调用时初始化一次）
+static const uint32_t* crc32_table() {
+    static uint32_t table[256];
+    static bool initialized = false;
+    if (!initialized) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int j = 0; j < 8; ++j) {
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        initialized = true;
+    }
+    return table;
+}
+
+// 增量更新 CRC（可分段喂入数据），调用者负责初始值和最终异或
+static uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+    const uint32_t* table = crc32_table();
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return crc;
+}
+
+// 完整计算一段数据的 CRC-32
+uint32_t crc32_checksum(const void* data, size_t len) {
+    uint32_t crc = crc32_update(0xFFFFFFFFu,
+                                static_cast<const uint8_t*>(data), len);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// ============================================================================
+// 内存缓冲序列化 — 构建时先把整个块序列化到 std::string，再统一写文件
+//
+// 【为什么要缓冲？】
+// 1. 块尾的 CRC 需要覆盖"整个块的内容"，必须先算完才能写
+// 2. 一次 write 比几十次小 write 高效（减少系统调用）
+// 3. 与读取侧的"读块到内存再扫描"对称，读写模型一致
+// ============================================================================
+static void write_uint32(std::string& out, uint32_t val) {
+    uint8_t buf[4];
+    buf[0] = val & 0xFF;
+    buf[1] = (val >> 8) & 0xFF;
+    buf[2] = (val >> 16) & 0xFF;
+    buf[3] = (val >> 24) & 0xFF;
+    out.append(reinterpret_cast<const char*>(buf), 4);
+}
+
+static void write_string(std::string& out, const std::string& s) {
+    write_uint32(out, static_cast<uint32_t>(s.size()));
+    out.append(s.data(), s.size());
+}
+
+// 从内存缓冲中解析（get 和 Iterator 在块加载到内存后使用）
+static uint32_t read_uint32_buf(const std::string& buf, size_t& pos) {
+    uint32_t v = static_cast<uint8_t>(buf[pos])
+               | (static_cast<uint8_t>(buf[pos + 1]) << 8)
+               | (static_cast<uint8_t>(buf[pos + 2]) << 16)
+               | (static_cast<uint8_t>(buf[pos + 3]) << 24);
+    pos += 4;
+    return v;
+}
+
+static std::string read_string_buf(const std::string& buf, size_t& pos) {
+    uint32_t len = read_uint32_buf(buf, pos);
+    std::string s = buf.substr(pos, len);
+    pos += len;
+    return s;
+}
+
+// ============================================================================
 // Header 读写
 // ============================================================================
 void SSTable::write_header(std::ofstream& out, const SSTable::Header& hdr) {
@@ -197,6 +286,69 @@ SSTable::BlockMeta SSTable::read_block_meta(std::ifstream& in, uint64_t offset) 
 }
 
 // ============================================================================
+// 读取一个完整的块到内存并校验 CRC
+//
+// 【返回值】true = 校验通过；false = 读取失败或 CRC 不匹配（数据损坏）
+// 【输出】解析出的块头字段 + 条目数据区（不包含块尾的 CRC 字段）
+//
+// 边读边算 CRC：把块头（min_key/max_key/num/data_bytes）和条目数据
+// 的原始字节逐段喂给 crc32_update，最后和块尾存储的 CRC 比对。
+// ============================================================================
+static bool read_block_verify(std::ifstream& in, uint64_t offset,
+                              std::string& min_key, std::string& max_key,
+                              uint32_t& num_entries, uint32_t& data_bytes,
+                              std::string& entries_buf) {
+    in.clear();
+    in.seekg(offset);
+    if (!in) return false;
+
+    uint32_t crc = 0xFFFFFFFFu;   // CRC 初始值
+    uint8_t  lbuf[4];
+
+    // 读 4 字节长度前缀并喂给 CRC
+    auto read_and_feed = [&](std::string& dst) -> bool {
+        if (!in.read(reinterpret_cast<char*>(lbuf), 4)) return false;
+        crc = crc32_update(crc, lbuf, 4);
+        uint32_t len = lbuf[0] | (lbuf[1] << 8) | (lbuf[2] << 16) | (lbuf[3] << 24);
+        dst.resize(len);
+        if (len > 0) {
+            if (!in.read(&dst[0], len)) return false;
+            crc = crc32_update(crc,
+                reinterpret_cast<const uint8_t*>(dst.data()), len);
+        }
+        return true;
+    };
+
+    // ---- 块头：min_key / max_key / num_entries / data_bytes ----
+    if (!read_and_feed(min_key)) return false;
+    if (!read_and_feed(max_key)) return false;
+
+    if (!in.read(reinterpret_cast<char*>(lbuf), 4)) return false;
+    crc = crc32_update(crc, lbuf, 4);
+    num_entries = lbuf[0] | (lbuf[1] << 8) | (lbuf[2] << 16) | (lbuf[3] << 24);
+
+    if (!in.read(reinterpret_cast<char*>(lbuf), 4)) return false;
+    crc = crc32_update(crc, lbuf, 4);
+    data_bytes = lbuf[0] | (lbuf[1] << 8) | (lbuf[2] << 16) | (lbuf[3] << 24);
+
+    // ---- 条目数据区 ----
+    entries_buf.resize(data_bytes);
+    if (data_bytes > 0) {
+        if (!in.read(&entries_buf[0], data_bytes)) return false;
+        crc = crc32_update(crc,
+            reinterpret_cast<const uint8_t*>(entries_buf.data()), data_bytes);
+    }
+
+    // ---- 块尾存储的 CRC ----
+    if (!in.read(reinterpret_cast<char*>(lbuf), 4)) return false;
+    uint32_t stored_crc = lbuf[0] | (lbuf[1] << 8) | (lbuf[2] << 16) | (lbuf[3] << 24);
+
+    crc ^= 0xFFFFFFFFu;   // CRC 最终异或
+
+    return crc == stored_crc;
+}
+
+// ============================================================================
 // 核心：构建 SSTable
 // ============================================================================
 SSTable SSTable::build(const std::string& filepath,
@@ -213,7 +365,7 @@ SSTable SSTable::build(const std::string& filepath,
     // 跳过 header 占位（最后回填）
     //
     // 文件当前布局：
-    // [ (预留 32 字节 header) ][ Block 0 ][ Block 1 ]...[ Bloom ][ Block Index ]
+    // [ (预留 40 字节 header) ][ Block 0 ][ Block 1 ]...[ Bloom ][ Block Index ]
     //
     // 为什么要跳过 header 先不写？
     // → 因为 header 里需要 entry_count 和块索引偏移量，
@@ -243,16 +395,23 @@ SSTable SSTable::build(const std::string& filepath,
 
         uint64_t block_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
 
-        // 写块头：[min_key][max_key][num_entries(4B)][data_bytes(4B)]
-        write_string(out, pending.min_key);
-        write_string(out, pending.max_key);
-        write_uint32(out, static_cast<uint32_t>(pending.entries.size()));
-        write_uint32(out, pending.data_bytes);
-
-        // 写块内所有 entry
+        // 先把整个块序列化到内存缓冲：
+        // [min_key][max_key][num_entries][data_bytes][entries...]
+        // 因为块尾的 CRC 必须覆盖整个块，所以先算完再一次性写文件
+        std::string buf;
+        write_string(buf, pending.min_key);
+        write_string(buf, pending.max_key);
+        write_uint32(buf, static_cast<uint32_t>(pending.entries.size()));
+        write_uint32(buf, pending.data_bytes);
         for (const auto& kv : pending.entries) {
-            write_entry(out, kv.first, kv.second);
+            write_string(buf, kv.first);
+            write_string(buf, kv.second);
         }
+
+        // 计算 CRC-32 并追加到块尾
+        uint32_t crc = crc32_checksum(buf.data(), buf.size());
+        out.write(buf.data(), buf.size());
+        write_uint32(out, crc);
 
         // 记录到块索引
         BlockMeta meta;
@@ -475,7 +634,8 @@ SSTable& SSTable::operator=(SSTable&& other) noexcept {
 // 1. Bloom Filter 快速否定
 // 2. 在块索引中二分查找 → 找最后一个 min_key ≤ key 的块
 // 3. 检查 key 是否在 [min_key, max_key] 区间 → 不在则返回 false
-// 4. 块内顺序扫描 entry，直到找到 key 或超过 key
+// 4. 读取整个块到内存并校验 CRC → 不匹配抛异常（数据损坏）
+// 5. 块内顺序扫描 entry，直到找到 key 或超过 key
 // ============================================================================
 bool SSTable::get(const std::string& key, std::string& value) const {
     if (!file_.is_open() || block_index_.empty()) {
@@ -507,21 +667,23 @@ bool SSTable::get(const std::string& key, std::string& value) const {
         return false;  // key 落在块间隙中
     }
 
-    // 第三步：块内顺序扫描
-    // 跳到该块 entry 数据的起始位置
-    // 块布局：[min_key][max_key][num_entries(4B)][data_bytes(4B)][entries...]
-    file_.clear();  // 清除可能的 EOF 标志
-    file_.seekg(it->offset);
-    read_string(file_);   // 跳过 min_key
-    read_string(file_);   // 跳过 max_key
-    read_uint32(file_);   // 跳过 num_entries
-    read_uint32(file_);   // 跳过 data_bytes
+    // 第三步：读取整个块到内存并校验 CRC
+    // 【知识点】这是"静默损坏检测"的关键一步——
+    // 磁盘位翻转、坏扇区等不会让读取报错，但会让 CRC 不匹配。
+    // 一旦不匹配，宁可抛异常，也不能返回错误数据给上层。
+    std::string min_k, max_k;
+    uint32_t num_entries, data_bytes;
+    std::string entries_buf;
+    if (!read_block_verify(file_, it->offset, min_k, max_k,
+                           num_entries, data_bytes, entries_buf)) {
+        throw std::runtime_error("SSTable checksum mismatch: " + filepath_);
+    }
 
-    std::string cur_key, cur_val;
-    for (uint32_t i = 0; i < it->num_entries; ++i) {
-        if (!read_entry(file_, cur_key, cur_val)) {
-            break;
-        }
+    // 第四步：在内存缓冲中顺序扫描
+    size_t pos = 0;
+    for (uint32_t i = 0; i < num_entries; ++i) {
+        std::string cur_key = read_string_buf(entries_buf, pos);
+        std::string cur_val = read_string_buf(entries_buf, pos);
         if (cur_key == key) {
             value = cur_val;
             return true;
@@ -557,10 +719,17 @@ struct SSTable::Iterator::Impl {
     bool valid_flag;
     std::vector<BlockMeta> block_index;
 
+    // 当前块的条目数据在内存中的缓冲 + 读取游标
+    // 【为什么改成缓冲式？】每个块整体读入内存并校验 CRC 后，
+    // 在内存里按游标解析条目，比逐条从磁盘读更快，也方便校验
+    std::string block_buf_;
+    size_t block_cursor_;
+
     Impl(const std::string& path, const std::vector<BlockMeta>& blk_idx)
         : block_idx(0), entries_left(0)
         , total_blocks(static_cast<uint32_t>(blk_idx.size()))
         , valid_flag(false), block_index(blk_idx)
+        , block_cursor_(0)
     {
         file.open(path, std::ios::binary);
         if (!file.is_open() || block_index.empty()) return;
@@ -571,16 +740,20 @@ struct SSTable::Iterator::Impl {
         advance();
     }
 
-    // 将文件指针定位到指定块的 entry 数据起始处
+    // 将指定块整体读入内存并校验 CRC
     void seek_to_block_entries(uint32_t bi) {
         const auto& bm = block_index[bi];
-        file.seekg(bm.offset);
-        read_string(file);    // 跳过 min_key
-        read_string(file);    // 跳过 max_key
-        read_uint32(file);    // 跳过 num_entries
-        read_uint32(file);    // 跳过 data_bytes
-        entries_left = bm.num_entries;
+        std::string min_k, max_k;
+        uint32_t num_entries, data_bytes;
+        if (!read_block_verify(file, bm.offset, min_k, max_k,
+                               num_entries, data_bytes, block_buf_)) {
+            // 块数据损坏：CRC 不匹配 → 迭代无法继续
+            throw std::runtime_error("SSTable checksum mismatch: block "
+                                     + std::to_string(bi));
+        }
+        entries_left = num_entries;
         block_idx = bi;
+        block_cursor_ = 0;
     }
 
     // 定位到第一个 ≥ target 的条目（O(log n) 定位块 + 块内扫描）
@@ -624,16 +797,8 @@ struct SSTable::Iterator::Impl {
         // 第三步：块内顺序扫描，找到第一个 ≥target 的 entry
         while (true) {
             if (entries_left > 0) {
-                if (!file.is_open() || file.eof() || file.peek() == EOF) {
-                    valid_flag = false;
-                    return;
-                }
-                current_key   = read_string(file);
-                current_value = read_string(file);
-                if (file.fail()) {
-                    valid_flag = false;
-                    return;
-                }
+                current_key   = read_string_buf(block_buf_, block_cursor_);
+                current_value = read_string_buf(block_buf_, block_cursor_);
                 --entries_left;
 
                 if (current_key >= target) {
@@ -655,18 +820,10 @@ struct SSTable::Iterator::Impl {
     // 读取下一条 key-value 到 current_key / current_value
     void advance() {
         while (true) {
-            // 当前块还有条目 → 读取下一条
+            // 当前块还有条目 → 从内存缓冲读取下一条
             if (entries_left > 0) {
-                if (!file.is_open() || file.eof() || file.peek() == EOF) {
-                    valid_flag = false;
-                    return;
-                }
-                current_key   = read_string(file);
-                current_value = read_string(file);
-                if (file.fail()) {
-                    valid_flag = false;
-                    return;
-                }
+                current_key   = read_string_buf(block_buf_, block_cursor_);
+                current_value = read_string_buf(block_buf_, block_cursor_);
                 --entries_left;
                 valid_flag = true;
                 return;

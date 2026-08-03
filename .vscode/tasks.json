@@ -102,6 +102,23 @@
             ],
             "options": { "cwd": "${workspaceFolder}" },
             "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "build integrity test",
+            "type": "shell",
+            "command": "g++",
+            "args": [
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-I", "engine/include",
+                "-o", "engine/tests/test_integrity.exe",
+                "engine/tests/test_integrity.cpp",
+                "engine/src/memtable.cpp",
+                "engine/src/sstable.cpp",
+                "engine/src/lsm_tree.cpp",
+                "engine/src/wal.cpp"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$gcc"]
         }
     ]
 }
