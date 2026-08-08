@@ -187,8 +187,8 @@
   },
   "active": "5ef20b92c53637d5",
   "lastOpenFiles": [
-    "sstable.md",
     "memtable.md",
-    "skip_list.md"
+    "skip_list.md",
+    "sstable.md"
   ]
 }
