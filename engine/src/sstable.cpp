@@ -38,7 +38,7 @@ static uint32_t read_uint32(std::ifstream& in) {
     in.read(reinterpret_cast<char*>(buf), 4);
     return buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
 }
-//上下两个的区别就是前者int32后者int64
+//上下两个的区别就是前者int32后者int64，1个8byte一个4byte
 static void write_uint64(std::ofstream& out, uint64_t val) {
     uint8_t buf[8];
     for (int i = 0; i < 8; ++i) {
@@ -60,8 +60,9 @@ static uint64_t read_uint64(std::ifstream& in) {
 // 【知识点】写入变长字符串 = 先写长度（4 字节），再写数据
 // 这是最常见最简单的二进制序列化格式（也叫 length-prefixed string）
 static void write_string(std::ofstream& out, const std::string& s) {
-    //通过计算字符串s的长度来放置s到out的内存中
+    //写当前数据的字节数
     write_uint32(out, static_cast<uint32_t>(s.size()));
+    //写当前数据
     out.write(s.data(), s.size());
 }
 
@@ -96,8 +97,9 @@ static uint32_t optimal_num_hashes(int bits_per_key) {
     return k < 1 ? 1 : k;
 }
 
-// 在位图中设置第 pos 位
+// 在位图中设置第 pos 位(pos是比特位)
 static void bloom_set_bit(std::vector<uint8_t>& bitmap, uint64_t pos) {
+    //在bitmap中pos/8即对应字节位，对0000 0001逻辑左移pos%8位对应比特位
     bitmap[pos / 8] |= (1U << (pos % 8));
 }
 
@@ -110,14 +112,16 @@ static bool bloom_get_bit(const std::vector<uint8_t>& bitmap, uint64_t pos) {
 template<typename Func>
 static void bloom_hash(const std::string& key, uint32_t num_hashes, uint64_t bitmap_bits, Func callback) {
     uint64_t h1 = std::hash<std::string>{}(key);//std函数的哈希
-    uint64_t h2 = fnv1a_64(key);
+    uint64_t h2 = fnv1a_64(key);//手动做的哈希
     // 双哈希: pos_i = (h1 + i * h2) % bitmap_bits(若h2%bits==0会导致只有一个bit标记位，大幅提升假阳性)
     for (uint32_t i = 0; i < num_hashes; ++i) {
         uint64_t pos = (h1 + i * h2) % bitmap_bits;//h1+ih2做双哈希
-        //把双哈希得到的值进行bitmap映射
+        //这里用callback可以省略调用，bloomhash可以用于设置位图，也可以用于检查位图(bloomfilter过滤)
+        //所以用callback可以直接为两个功能服务而不是单独的设置/检查
         callback(pos);
     }
 }
+//下面两个函数实际上是对bloom_hash的细分，一个用于插入一个用于检查
 
 // 将一个 key 插入 Bloom Filter
 static void bloom_insert(const std::string& key, uint32_t num_hashes,
@@ -160,6 +164,7 @@ static bool bloom_check(const std::string& key, uint32_t num_hashes,
 // 生成/返回 256 项 CRC 查找表（首次调用时初始化一次）
 static const uint32_t* crc32_table() {
     static uint32_t table[256];
+    //这里不用static会导致每次求crc都重新初始化一次
     static bool initialized = false;
     if (!initialized) {
         for (uint32_t i = 0; i < 256; ++i) {
@@ -191,13 +196,14 @@ uint32_t crc32_checksum(const void* data, size_t len) {
 }
 
 // ============================================================================
-// 内存缓冲序列化 — 构建时先把整个块序列化到 std::string，再统一写文件
+// 内存缓冲序列化 — 把数据写到内存，最后再统一写进磁盘
 //
 // 【为什么要缓冲？】
 // 1. 块尾的 CRC 需要覆盖"整个块的内容"，必须先算完才能写
-// 2. 一次 write 比几十次小 write 高效（减少系统调用）
+// 2. 减少文件io，加快读写
 // 3. 与读取侧的"读块到内存再扫描"对称，读写模型一致
 // ============================================================================
+//把数据写到内存
 static void write_uint32(std::string& out, uint32_t val) {
     uint8_t buf[4];
     buf[0] = val & 0xFF;
@@ -238,8 +244,10 @@ void SSTable::write_header(std::ofstream& out, const SSTable::Header& hdr) {
     write_uint32(out, hdr.version);
     write_uint32(out, hdr.entry_count);
     write_uint32(out, hdr.block_size);
-    // 写入 reserved 字段（包含 block_index_offset 和 bloom_offset）
-    out.write(reinterpret_cast<const char*>(hdr.reserved), sizeof(hdr.reserved));
+    // 偏移量字段统一走 write_uint64（显式小端），和 magic 等字段保持一致
+    write_uint64(out, hdr.block_index_offset);
+    write_uint64(out, hdr.bloom_offset);
+    write_uint32(out, hdr.padding);   // 预留 4 字节
 }
 
 SSTable::Header SSTable::read_header(std::ifstream& in) {
@@ -248,7 +256,9 @@ SSTable::Header SSTable::read_header(std::ifstream& in) {
     hdr.version     = read_uint32(in);
     hdr.entry_count = read_uint32(in);
     hdr.block_size  = read_uint32(in);
-    in.read(reinterpret_cast<char*>(hdr.reserved), sizeof(hdr.reserved));
+    hdr.block_index_offset = read_uint64(in);
+    hdr.bloom_offset       = read_uint64(in);
+    hdr.padding            = read_uint32(in);   // 跳过预留字节
     return hdr;
 }
 
@@ -326,6 +336,7 @@ static bool read_block_verify(std::ifstream& in, uint64_t offset,
     };
 
     // ---- 块头：min_key / max_key / num_entries / data_bytes ----
+    //这里加crc的原因是crc是涵括整个block的，所以要从minkey开始计算crc一直往后算，边读边算
     if (!read_and_feed(min_key)) return false;
     if (!read_and_feed(max_key)) return false;
 
@@ -436,13 +447,15 @@ SSTable SSTable::build(const std::string& filepath,
     // Lambda：将当前积累的块写出到文件
     auto flush_block = [&]() {
         if (pending.entries.empty()) return;
-
+        //记录当前指针作为offset
         uint64_t block_offset = out.tellp();  // 【知识点】tellp() = 当前写入位置
 
         // 先把整个块序列化到内存缓冲：
         // [min_key][max_key][num_entries][data_bytes][entries...]
         // 因为块尾的 CRC 必须覆盖整个块，所以先算完再一次性写文件
+        // 创建缓冲区(空字符串)
         std::string buf;
+        //往其中写入hdr数据
         write_string(buf, pending.min_key);
         write_string(buf, pending.max_key);
         write_uint32(buf, static_cast<uint32_t>(pending.entries.size()));
@@ -452,7 +465,7 @@ SSTable SSTable::build(const std::string& filepath,
             write_string(buf, kv.second);
         }
 
-        // 计算 CRC-32 并追加到块尾
+        // 计算crc并且写入磁盘
         uint32_t crc = crc32_checksum(buf.data(), buf.size());
         out.write(buf.data(), buf.size());
         write_uint32(out, crc);
@@ -464,6 +477,7 @@ SSTable SSTable::build(const std::string& filepath,
         meta.offset      = block_offset;
         meta.num_entries = static_cast<uint32_t>(pending.entries.size());
         meta.data_bytes  = pending.data_bytes;
+        //留给最后blk_idx写
         block_index.push_back(std::move(meta));
 
         pending = PendingBlock{};  // 重置
@@ -537,15 +551,13 @@ SSTable SSTable::build(const std::string& filepath,
     // ---- 第四阶段：回填 Header ----
     out.seekp(0);  // 回到文件开头
     Header hdr;
-    hdr.magic       = MAGIC;
-    hdr.version     = VERSION;
-    hdr.entry_count = total_count;
-    hdr.block_size  = block_size;
-    std::memset(hdr.reserved, 0, sizeof(hdr.reserved));
-    // reserved[0..7]: block_index_offset
-    std::memcpy(hdr.reserved, &block_index_offset, sizeof(block_index_offset));
-    // hdr.reserved下一位就是bloom过滤器的起始位置
-    std::memcpy(hdr.reserved + 8, &bloom_offset, sizeof(uint64_t));
+    hdr.magic              = MAGIC;
+    hdr.version            = VERSION;
+    hdr.entry_count        = total_count;
+    hdr.block_size         = block_size;
+    hdr.block_index_offset = block_index_offset;  // 直接赋值，由 write_uint64 显式小端落盘
+    hdr.bloom_offset       = bloom_offset;        // 0 = 无 Bloom Filter
+    hdr.padding            = 0;
     write_header(out, hdr);
 
     out.close();
@@ -598,9 +610,8 @@ SSTable::SSTable(const std::string& filepath)
     block_size_  = hdr.block_size;
 
     // ---- 读取 Block Index ----
-    // reserved[0..7]: block_index_offset
-    uint64_t block_idx_off = 0;
-    std::memcpy(&block_idx_off, hdr.reserved, 8);
+    // 偏移量已由 read_header 按小端解码为真字段，直接取用
+    uint64_t block_idx_off = hdr.block_index_offset;
 
     file_.seekg(block_idx_off);
     uint32_t num_blocks = read_uint32(file_);
@@ -621,10 +632,8 @@ SSTable::SSTable(const std::string& filepath)
     }
 
     // ---- 读取 Bloom Filter ----
-    // reserved[8..15]: bloom_offset（0 = 旧格式，没有 Bloom Filter）
-    uint64_t bloom_off = 0;
-    //获取bloom偏移量(bloom filter起始地址)
-    std::memcpy(&bloom_off, hdr.reserved + 8, sizeof(uint64_t));
+    // bloom_offset 为 0 表示旧格式/没有 Bloom Filter
+    uint64_t bloom_off = hdr.bloom_offset;
     //若存在bloomfilter则进行后续操作
     if (bloom_off > 0 && bloom_off < block_idx_off) {
         // 跳到 Bloom Filter 区域
@@ -816,7 +825,7 @@ struct SSTable::Iterator::Impl {
         }
 
         // 第一步：块索引二分查找
-        // 找到key会存在的所有block
+        // 找到key会存在的block
         auto cmp = [](const std::string& k, const BlockMeta& bm) {
             return k < bm.min_key;
         };

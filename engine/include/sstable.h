@@ -16,9 +16,9 @@
 // │  magic(8) | version(4)=3     │
 // │  entry_count(4)               │  全部条目总数
 // │  block_size(4)                │  每块目标字节数（默认 4096）
-// │  reserved[0..7] = blk_idx_off│  块索引区起始位置
-// │  reserved[8..15]= bloom_off  │  Bloom Filter 起始位置 (0=无)
-// │  reserved[16..19] (padding)  │
+// │  block_index_offset(8)       │  块索引区起始位置
+// │  bloom_offset(8)             │  Bloom Filter 起始位置 (0=无)
+// │  padding(4)                  │  预留
 // ├──────────────────────────────┤
 // │  Block 0                     │
 // │  [min_key_len(4)][min_key]   │  块内最小 key
@@ -26,7 +26,7 @@
 // │  [num_entries(4)]            │  块内条目数
 // │  [data_bytes(4)]             │  块内 entry 数据总字节数
 // │  [entry 0][entry 1]...       │  key_len|key|val_len|value...
-// │  [crc32(4)]                  │  ← 整个块的校验和（v3 新增）
+// │  [crc32(4)]                  │  整个块的校验和
 // ├──────────────────────────────┤
 // │  Block 1...                  │
 // ├──────────────────────────────┤
@@ -104,7 +104,12 @@ private:
         uint32_t version;
         uint32_t entry_count;
         uint32_t block_size;       // v1 叫 index_interval，v2 复用为 block_size
-        uint8_t  reserved[20];     // [0..7]=block_index_offset, [8..15]=bloom_offset, [16..19]=padding
+        // 两个偏移量用真字段声明，而不是塞进字节数组：
+        // 这样写入走 write_uint64 显式小端序列化，与其余字段一致，
+        // 避免之前 memcpy 主机字节序带来的跨平台不一致问题
+        uint64_t block_index_offset;  // 块索引区起始位置
+        uint64_t bloom_offset;        // Bloom Filter 起始位置 (0=无)
+        uint32_t padding;             // 预留 4 字节，保持 header 总长 40B
     };
 
     // 块元数据（内存中的块索引条目）

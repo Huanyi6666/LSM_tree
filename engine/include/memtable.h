@@ -10,7 +10,7 @@
 // 1. 所有写入先到这里
 // 2. 底层用 SkipList 维护有序键值对
 // 3. 满了（超过内存上限）就冻结，然后刷到磁盘上的 SSTable
-// 4. 删除操作写入一个"墓碑"标记
+// 4. 删除操作实际是写入墓碑而不是删除
 //
 // ============================================================================
 
@@ -58,6 +58,7 @@ public:
         std::string key() const;
         std::string value() const;
     private:
+        //友元定义，允许memtable访问iterator的私有成员
         friend class MemTable;
         struct IterImpl;
         std::unique_ptr<IterImpl> impl_;

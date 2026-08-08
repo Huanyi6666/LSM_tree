@@ -41,7 +41,9 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": false
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
               },
               "icon": "lucide-folder-closed",
               "title": "文件列表"
@@ -78,8 +80,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300,
-    "collapsed": true
+    "width": 300
   },
   "right": {
     "id": "32768e4f0423bec9",
@@ -185,5 +186,9 @@
     }
   },
   "active": "5ef20b92c53637d5",
-  "lastOpenFiles": []
+  "lastOpenFiles": [
+    "sstable.md",
+    "memtable.md",
+    "skip_list.md"
+  ]
 }

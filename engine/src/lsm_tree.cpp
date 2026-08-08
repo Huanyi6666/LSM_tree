@@ -1,3 +1,4 @@
+//读代码顺序skiplist.h → memtable → sstable → wal → lsm_tree。
 // LSMTree 实现 — LSM-Tree 引擎的总控制器
 #include "lsm_tree.h"
 #include "memtable.h"

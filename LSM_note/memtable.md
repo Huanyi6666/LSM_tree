@@ -1,0 +1,10 @@
+skip_list是用于存储数据的数据结构，其实现基本都是模板，故无需.cpp具体实现，可以全部装入header但memtable不行，所以这里会分开来讲hdr和src
+# memtable.h
+整个memtable只需要2个class：
+Memtable类中包含了构造析构函数，增删查，查有两种，一种是查原始值，一种是提供具体服务的查询，两者的差别就是后者查到墓碑值会返回false但前者仍然返回True。
+然后是iterator，其用于迭代数据，包含了构造析构函数，并且专门做了移动赋值的函数，此外就是和skip_list->iterator差不多的函数valid,next等等
+**需要重点指明**的是两者具体的数据类型，或者说结构是被包装好封装在private中，各自的impl实际就是skip_list的主体，放在private类中就可以保证它们不对外可见
+# memtable.cpp
+memtable.impl就是skiplist+memory_limit+approx_memory。
+iterator.impl就是skiplist.iterator
+写入有一个值得说的点：在skiplist的put中已经处理了key存在的情况，为什么还要检查一次呢？因为put要计算内存变动，直接put是没问题，但是无法处理内存变动，计算approx_memory
