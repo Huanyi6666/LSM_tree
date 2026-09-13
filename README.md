@@ -2,7 +2,7 @@
 
 一个从零实现的 **LSM-Tree 存储引擎**（C++17，Windows / MinGW g++），作为学习项目逐步实现：SkipList → MemTable → WAL → SSTable（Block-based + Bloom Filter + CRC-32）→ Compaction → Range Scan → fsync 落盘。
 
-> 这是一个**学习项目**：源码里的中文注释是作者逐步读懂代码后自己写下的理解笔记，配套的 teach-back 笔记在 `info/`，暂未上传。设计目标是"每一行都学懂"，不保证生产级可用。
+> 这是一个**学习项目**：源码里的中文注释是作者逐步读懂代码后自己写下的理解笔记，配套的 teach-back 笔记在 `LSM_note/`，暂未上传。设计目标是"每一行都学懂"，不保证生产级可用。
 
 ## 功能特性
 
@@ -59,7 +59,7 @@ engine/
 │   ├── lsm_tree.cpp
 │   └── lsm_api.cpp
 └── tests/              test_*.cpp + 编译出的 test_*.exe
-info/                   学习笔记（Obsidian vault）
+LSM_note/               学习笔记（Obsidian vault）
 build_dll.sh            构建 lsm_engine.dll 的脚本
 .vscode/                VS Code 构建任务（tasks.json）
 ```
@@ -185,11 +185,12 @@ Header 40B = magic(8) | version(4)=3 | entry_count(4) | block_size(4)
 
 ## 学习笔记
 
-`info/` 是 Obsidian vault，与代码一一对应的 teach-back 笔记：
+`LSM_note/` 是 Obsidian vault，与代码一一对应的 teach-back 笔记：
 
-- `info/skip_list.md`
-- `info/memtable.md`
-- `info/sstable.md`（含 quiz 与答疑记录）
+- `LSM_note/skip_list.md`
+- `LSM_note/memtable.md`
+- `LSM_note/sstable.md`（含 quiz 与答疑记录）
+- `LSM_note/wal.md`
 
 ## 后续计划
 

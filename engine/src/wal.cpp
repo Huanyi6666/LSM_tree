@@ -147,6 +147,11 @@ void WAL::sync() {
 // ============================================================================
 // 重放 — 从 WAL 文件恢复数据
 // ============================================================================
+//重放没有考虑WAL的东西是否已经存在于memtable，因为程序关闭，断电情况下
+//replay只在 LSMTree 构造时运行一次，此时 memtable 是刚创建的空表
+//还没有任何 put 写入过，所以不用查重，直接把 WAL 全部写进去即可。
+//但是可能存在数据写入sstable但wal未删干净的情况，不过此时重放不会导致
+//数据出现逻辑错误，语义正确故不用担心
 int WAL::replay(const std::string& filepath,
                 std::function<void(const std::string&, const std::string&)> callback) {
     // 【知识点】用 std::ifstream 以二进制模式读取

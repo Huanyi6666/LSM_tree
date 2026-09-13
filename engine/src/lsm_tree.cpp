@@ -6,6 +6,7 @@
 #include "wal.h"
 
 #include <algorithm>   // sort
+#include <cerrno>      // errno（删除旧 SSTable 失败时报错用）
 #include <cstdio>      // sprintf, sscanf
 #include <iostream>
 #include <memory>
@@ -109,6 +110,8 @@ struct LSMTree::Iterator::Impl {
             }
 
             // 第二步：检查有没有更新的 source（索引更小）也包含同一个 key
+            // 但是鉴于前文循环中保证了sst_iters.key<min_key，这里实际上存在防御性冗余
+            // 这里的if判断和下文的for循环都可以删除而不影响实际功能
             int newest_src = min_src;
             if (min_src > 0 && mem_iter.valid() && mem_iter.key() == min_key) {
                 newest_src = 0;
@@ -200,7 +203,7 @@ private:
             }
 
             // 第二步：检查有没有更新（索引更小）的 SSTable 也包含这个 key
-            // SSTable 列表是从新到旧排列的，索引 0 是最新的
+            // 同样的防御性冗余
             int newest_idx = min_idx;
             for (int i = 0; i < min_idx; ++i) {
                 if (iters_[i].valid() && iters_[i].key() == min_key) {
@@ -527,41 +530,67 @@ size_t LSMTree::compact() {
         return sstables_.size();
     }
 
-    // 2. 为每个 SSTable 创建迭代器
-    // 注意：sstables_ 是从新到旧排列的，MergeIterator 需要这个顺序
-    std::vector<SSTable::Iterator> iters;
-    iters.reserve(sstables_.size());
+    // 【为什么先把旧文件路径抄一份？】
+    // 第 4 步会先析构旧的 SSTable 对象，析构之后就取不到 filepath() 了，
+    // 所以要在动手之前把"待删除的旧文件"记下来。
+    std::vector<std::string> old_paths;
+    old_paths.reserve(sstables_.size());
     for (const auto& sst : sstables_) {
-        //找到每个sstable中最小的键值
-        iters.push_back(sst->begin());
+        old_paths.push_back(sst->filepath());
     }
 
-    // 3. K 路归并 → 写入新 SSTable
+    // 2~3. K 路归并 → 写入新 SSTable
+    // 注意：sstables_ 是从新到旧排列的，MergeIterator 需要这个顺序
     std::string compact_path = next_sstable_path();
     ++sstable_seq_;
 
-    MergeIterator merge_iter(std::move(iters));
-
-    // 如果归并后没有有效数据（全是墓碑），不创建空文件
-    if (!merge_iter.valid()) {
-        // 清理旧文件并清空列表
-        for (auto& sst : sstables_) {
-            std::remove(sst->filepath().c_str());
+    // 用一对花括号把"归并阶段"圈起来：
+    // 块结束时迭代器析构，它们各自持有的 ifstream 句柄随之关闭
+    // （SSTable::Iterator::Impl 里是独立打开的一份句柄）。
+    // 旧文件的读句柄必须先关掉，第 4 步才能删掉它们。
+    std::unique_ptr<SSTable> compacted;
+    bool merged_all_tombstones = false;
+    {
+        std::vector<SSTable::Iterator> iters;
+        iters.reserve(sstables_.size());
+        for (const auto& sst : sstables_) {
+            //找到每个sstable中最小的键值
+            iters.push_back(sst->begin());
         }
-        sstables_.clear();
+
+        MergeIterator merge_iter(std::move(iters));
+
+        // 如果归并后没有有效数据（全是墓碑），不创建空文件
+        if (!merge_iter.valid()) {
+            merged_all_tombstones = true;
+        } else {
+            // 构建合并后的 SSTable
+            compacted = std::make_unique<SSTable>(
+                SSTable::build(compact_path, merge_iter)
+            );
+        }
+    }
+
+    // 4. 先释放旧的 SSTable 对象（析构会关闭它们自己的 file_ 句柄），
+    //    再删除磁盘上的旧文件。
+    //    【顺序不能颠倒】Windows 不允许删除仍被打开的文件：
+    //    如果边持有句柄边删，std::remove 会失败并返回非 0（errno=EACCES，
+    //    对应 ERROR_SHARING_VIOLATION）；旧代码忽略了返回值，
+    //    于是旧文件全部残留在磁盘上，下次打开还会被当成有效 SSTable 加载。
+    sstables_.clear();
+    for (const auto& p : old_paths) {
+        if (std::remove(p.c_str()) != 0) {
+            // 删不掉不影响本次合并结果的正确性，但必须让人看见，
+            // 不能又一次"静默失败"（和 fsync / CRC 的原则一致：出错就报）
+            std::cerr << "[LSMTree] compact: failed to remove old sstable: "
+                      << p << " (errno=" << errno << ")" << std::endl;
+        }
+    }
+
+    if (merged_all_tombstones) {
         return 0;
     }
 
-    // 构建合并后的 SSTable
-    auto compacted = std::make_unique<SSTable>(
-        SSTable::build(compact_path, merge_iter)
-    );
-
-    // 4. 删除旧 SSTable 文件并替换列表
-    for (auto& sst : sstables_) {
-        std::remove(sst->filepath().c_str());
-    }
-    sstables_.clear();
     sstables_.push_back(std::move(compacted));
 
     return sstables_.size();
