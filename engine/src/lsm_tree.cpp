@@ -548,7 +548,7 @@ size_t LSMTree::compact() {
     // 块结束时迭代器析构，它们各自持有的 ifstream 句柄随之关闭
     // （SSTable::Iterator::Impl 里是独立打开的一份句柄）。
     // 旧文件的读句柄必须先关掉，第 4 步才能删掉它们。
-    std::unique_ptr<SSTable> compacted;
+    std::unique_ptr<SSTable> compacted;//compact后的sstable
     bool merged_all_tombstones = false;
     {
         std::vector<SSTable::Iterator> iters;
@@ -557,7 +557,7 @@ size_t LSMTree::compact() {
             //找到每个sstable中最小的键值
             iters.push_back(sst->begin());
         }
-
+        //上述k路归并完后iters就是整个有效的记录串
         MergeIterator merge_iter(std::move(iters));
 
         // 如果归并后没有有效数据（全是墓碑），不创建空文件
@@ -577,7 +577,7 @@ size_t LSMTree::compact() {
     //    如果边持有句柄边删，std::remove 会失败并返回非 0（errno=EACCES，
     //    对应 ERROR_SHARING_VIOLATION）；旧代码忽略了返回值，
     //    于是旧文件全部残留在磁盘上，下次打开还会被当成有效 SSTable 加载。
-    sstables_.clear();
+    sstables_.clear();//这里只是释放内存中的对象，后续还要删除磁盘中的数据
     for (const auto& p : old_paths) {
         if (std::remove(p.c_str()) != 0) {
             // 删不掉不影响本次合并结果的正确性，但必须让人看见，
@@ -590,7 +590,7 @@ size_t LSMTree::compact() {
     if (merged_all_tombstones) {
         return 0;
     }
-
+    //再把当前compact数据压入buffer pool
     sstables_.push_back(std::move(compacted));
 
     return sstables_.size();
