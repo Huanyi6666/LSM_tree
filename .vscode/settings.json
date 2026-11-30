@@ -1,0 +1,5 @@
+{
+    "terminal.integrated.env.windows": {
+        "PATH": "D:\\Tool\\mingw64\\bin;${env:PATH}"
+    }
+}

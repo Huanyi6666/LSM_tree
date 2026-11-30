@@ -17,8 +17,11 @@
 const std::string DATA_DIR = "tests/test_data/compact_db";
 
 void clean() {
+#ifdef _WIN32
     std::system("rmdir /s /q tests\\test_data\\compact_db 2> nul");
+#else
     std::system("rm -rf tests/test_data/compact_db 2> /dev/null");
+#endif
 }
 
 // ============================================================================

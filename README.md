@@ -13,6 +13,7 @@
 - 磁盘格式：Block-based SSTable（v3），分块存储 + 块索引二分查找
 - Bloom Filter：文件级布隆过滤器，快速排除不存在的 key
 - CRC-32：每块校验和，读取时边读边算，检测磁盘静默损坏
+- Block Cache：读侧 Clock 缓存已校验 block，`get` 命中时跳过文件读取
 - Compaction：合并所有 SSTable，去重并清理墓碑
 - Range Scan：跨 MemTable + 所有 SSTable 的归并迭代器（MergeIterator）
 - 单线程、无锁：写入路径简单直接，便于理解 LSM 核心思想
@@ -30,7 +31,8 @@
                     SSTable（不可变，0..N 个，新→旧）
 
    get   → MemTable → 找不到 → 逐个查 SSTable（新→旧）
-           → Bloom 过滤 → 块索引二分 → 范围检查 → 读块验 CRC → 块内扫描
+           → Bloom → 块索引二分 → 范围检查 → Block Cache 命中
+           → 未命中才读块验 CRC → 块内扫描
    scan  → MergeIterator 归并 MemTable + 所有 SSTable，去重、跳过墓碑
 ```
 
@@ -49,12 +51,14 @@ engine/
 │   ├── skiplist.h      SkipList 模板（全 header）
 │   ├── memtable.h      内存写缓冲（PIMPL）
 │   ├── wal.h           预写日志（含格式说明）
+│   ├── block_cache.h   读侧块缓存（Clock）
 │   ├── sstable.h       磁盘表（含 v3 文件格式注释）
 │   ├── lsm_tree.h      总控制器（含架构注释）
 │   └── lsm_api.h       C API（导出 DLL）
 ├── src/                实现
 │   ├── memtable.cpp
 │   ├── wal.cpp
+│   ├── block_cache.cpp
 │   ├── sstable.cpp     （最大的文件：Block + Bloom + CRC 都在这里）
 │   ├── lsm_tree.cpp
 │   └── lsm_api.cpp
@@ -79,15 +83,19 @@ bash build_dll.sh
 构建并运行单个测试（在仓库根目录）：
 
 ```bash
-g++ -std=c++17 -Wall -Wextra -O0 -g -I engine/include \
+g++ -std=c++17 -Wall -Wextra -O0 -g -static -I engine/include \
     -o engine/tests/test_sstable.exe \
     engine/tests/test_sstable.cpp \
-    engine/src/memtable.cpp engine/src/sstable.cpp engine/src/wal.cpp
+    engine/src/memtable.cpp engine/src/block_cache.cpp \
+    engine/src/sstable.cpp engine/src/wal.cpp
 
 ./engine/tests/test_sstable.exe
 ```
 
-测试清单（9 个可执行文件）：
+`-static` 会把 MinGW 运行时链接进 exe，避免重装系统或 PATH 变化后
+找不到 `libstdc++-6.dll` / `libgcc_s_seh-1.dll`。
+
+测试清单（10 个可执行文件）：
 
 | 测试 | 覆盖内容 |
 |---|---|
@@ -95,6 +103,7 @@ g++ -std=c++17 -Wall -Wextra -O0 -g -I engine/include \
 | `test_memtable` | MemTable 读写 / 墓碑 / 迭代器 |
 | `test_sstable` | SSTable 构建 / 查询 / 块索引 / CRC |
 | `test_bloom` | Bloom Filter 误判率 |
+| `test_block_cache` | 命中 / 淘汰 / 禁用 / 失效 / LSMTree 集成 |
 | `test_wal` | WAL 追加 / 重放 / 崩溃恢复 |
 | `test_lsm_tree` | put / get / remove / flush 全流程 |
 | `test_compaction` | 合并去重 / 墓碑清理 |
@@ -109,8 +118,8 @@ g++ -std=c++17 -Wall -Wextra -O0 -g -I engine/include \
 #include "lsm_tree.h"
 using namespace lsm;
 
-// 数据目录 + MemTable 上限（默认 4MB）
-LSMTree db("mydata", 4 * 1024 * 1024);
+// 数据目录 + MemTable 上限（默认 4MB）+ Block Cache 容量（默认 64MB）
+LSMTree db("mydata", 4 * 1024 * 1024, 64 * 1024 * 1024);
 
 db.put("name", "tom");
 
@@ -182,6 +191,7 @@ Header 40B = magic(8) | version(4)=3 | entry_count(4) | block_size(4)
 | v0.8 | fsync 落盘（先刷 SSTable 再删 WAL） |
 | v1.0 | 完整实现，测试全绿 |
 | v1.1 | 学习笔记追加（skip_list / memtable / sstable） |
+| v1.2 | 读侧 Block Cache（Clock，可配置容量，compaction 绕过） |
 
 ## 学习笔记
 
@@ -191,9 +201,10 @@ Header 40B = magic(8) | version(4)=3 | entry_count(4) | block_size(4)
 - `LSM_note/memtable.md`
 - `LSM_note/sstable.md`（含 quiz 与答疑记录）
 - `LSM_note/wal.md`
+- `LSM_note/block_cache.md`
 
 ## 后续计划
 
 - 分层 Compaction（Leveled Compaction）
-- Block Cache（LRU）
+- Block Cache 容量调优 / 命中率报表
 - 八股文 / mock 面试题 / 简历项目描述

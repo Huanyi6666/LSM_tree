@@ -1,10 +1,12 @@
 // SSTable 实现 — 这里你会学到 C++ 文件 I/O 的核心操作
 #include "sstable.h"
+#include "block_cache.h"
 
 #include <algorithm>
 #include <cstring>   // memcpy
 #include <iostream>
 #include <memory>
+#include <string_view>
 
 #ifdef _WIN32
 #include <io.h>       // _commit, _fileno (Windows)
@@ -233,6 +235,38 @@ static std::string read_string_buf(const std::string& buf, size_t& pos) {
     std::string s = buf.substr(pos, len);
     pos += len;
     return s;
+}
+
+// 只读视图版本：std::string_view会直接把buf中的string引用，而不需要用string造成不必要的内存浪费
+// find_in_block_entries 只做 key 比较，不需要为每个候选条目分配字符串。
+static std::string_view read_string_view(const std::string& buf, size_t& pos) {
+    uint32_t len = read_uint32_buf(buf, pos);
+    const char* data = buf.data() + pos;
+    pos += len;
+    return std::string_view(data, len);
+}
+
+// 在已经解析好的 block entries 数据区中查找 key。
+// 缓存命中和磁盘读入后的扫描共用这段逻辑，避免两条路径行为分叉。
+static bool find_in_block_entries(const std::string& entries_buf,
+                                  uint32_t num_entries,
+                                  const std::string& key,
+                                  std::string& value) {
+    const std::string_view key_view(key);//把key做成view便于同类型比较
+    size_t pos = 0;
+    for (uint32_t i = 0; i < num_entries; ++i) {
+        const std::string_view cur_key = read_string_view(entries_buf, pos);
+        const std::string_view cur_val = read_string_view(entries_buf, pos);
+        if (cur_key == key_view) {
+            // 只有命中时才把 value 复制到调用者缓冲区。
+            value.assign(cur_val.data(), cur_val.size());
+            return true;
+        }
+        if (cur_key > key_view) {
+            break;
+        }
+    }
+    return false;
 }
 
 // ============================================================================
@@ -666,9 +700,11 @@ SSTable::SSTable(SSTable&& other) noexcept
     , has_bloom_(other.has_bloom_)
     , bloom_num_hash_(other.bloom_num_hash_)
     , bloom_bitmap_(std::move(other.bloom_bitmap_))
+    , cache_(other.cache_)
 {
     other.entry_count_ = 0;
     other.has_bloom_   = false;
+    other.cache_       = nullptr;
 }
 
 SSTable& SSTable::operator=(SSTable&& other) noexcept {
@@ -682,8 +718,10 @@ SSTable& SSTable::operator=(SSTable&& other) noexcept {
         has_bloom_      = other.has_bloom_;
         bloom_num_hash_ = other.bloom_num_hash_;
         bloom_bitmap_   = std::move(other.bloom_bitmap_);
+        cache_          = other.cache_;
         other.entry_count_ = 0;
         other.has_bloom_   = false;
+        other.cache_       = nullptr;
     }
     return *this;
 }
@@ -728,7 +766,18 @@ bool SSTable::get(const std::string& key, std::string& value) const {
         return false;  // key 落在块间隙中
     }
 
-    // 第三步：读取整个块到内存并校验 CRC
+    // 第三步：先尝试读侧 block cache。
+    // 命中时块在插入 cache 前已经通过 CRC 校验，可以跳过重复文件 I/O。
+    if (cache_ != nullptr) {
+        const BlockCache::Block* cached = cache_->find(filepath_, it->offset);
+        if (cached != nullptr) {
+            return find_in_block_entries(cached->entries,
+                                         cached->num_entries,
+                                         key, value);
+        }
+    }
+
+    // 第四步：缓存未命中，读取整个块到内存并校验 CRC
     // 【知识点】这是"静默损坏检测"的关键一步——
     // 磁盘位翻转、坏扇区等不会让读取报错，但会让 CRC 不匹配。
     // 一旦不匹配，宁可抛异常，也不能返回错误数据给上层。
@@ -740,20 +789,21 @@ bool SSTable::get(const std::string& key, std::string& value) const {
         throw std::runtime_error("SSTable checksum mismatch: " + filepath_);
     }
 
-    // 第四步：在内存缓冲中顺序扫描
-    size_t pos = 0;
-    for (uint32_t i = 0; i < num_entries; ++i) {
-        std::string cur_key = read_string_buf(entries_buf, pos);
-        std::string cur_val = read_string_buf(entries_buf, pos);
-        if (cur_key == key) {
-            value = cur_val;
-            return true;
-        }
-        if (cur_key > key) {
-            break;  // 已超过，不用继续
-        }
+    // 第五步：在内存缓冲中顺序扫描
+    bool found = find_in_block_entries(entries_buf, num_entries, key, value);
+
+    // 第六步：只有 CRC 校验通过的块才允许进入 cache。
+    // 即使 key 不在这个块里也缓存它，后续同块查询仍能省掉文件 I/O。
+    if (cache_ != nullptr) {
+        BlockCache::Block block;
+        block.min_key    = min_k;
+        block.max_key    = max_k;
+        block.num_entries = num_entries;
+        block.data_bytes  = data_bytes;
+        block.entries     = std::move(entries_buf);
+        cache_->insert(filepath_, it->offset, std::move(block));
     }
-    return false;
+    return found;
 }
 
 // ============================================================================

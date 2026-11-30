@@ -21,8 +21,11 @@ const std::string DATA_DIR = "tests/test_data/wal_db";
 
 void clean() {
     std::remove(WAL_FILE.c_str());
+#ifdef _WIN32
     std::system("rmdir /s /q tests\\test_data\\wal_db 2> nul");
+#else
     std::system("rm -rf tests/test_data/wal_db 2> /dev/null");
+#endif
 }
 
 // ============================================================================

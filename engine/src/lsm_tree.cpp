@@ -1,6 +1,7 @@
 //读代码顺序skiplist.h → memtable → sstable → wal → lsm_tree。
 // LSMTree 实现 — LSM-Tree 引擎的总控制器
 #include "lsm_tree.h"
+#include "block_cache.h"
 #include "memtable.h"
 #include "sstable.h"
 #include "wal.h"
@@ -284,10 +285,12 @@ static std::vector<std::string> find_sstable_files(const std::string& dir) {
 // ============================================================================
 // 构造 / 析构
 // ============================================================================
-LSMTree::LSMTree(const std::string& data_dir, size_t memtable_limit)
+LSMTree::LSMTree(const std::string& data_dir, size_t memtable_limit,
+                 size_t block_cache_limit)
     : data_dir_(data_dir)
     , memtable_limit_(memtable_limit)
     , memtable_(std::make_unique<MemTable>(memtable_limit))
+    , block_cache_(std::make_unique<BlockCache>(block_cache_limit))
     , sstable_seq_(0)
 {
     // 确保数据目录存在
@@ -306,7 +309,8 @@ LSMTree::LSMTree(const std::string& data_dir, size_t memtable_limit)
     for (const auto& fname : files) {
         std::string full_path = data_dir_ + "/" + fname;
         try {
-            auto sst = std::make_unique<SSTable>(full_path);
+            auto sst = std::make_unique<SSTable>(full_path);//读取每个sstable并且实例化放入sstables
+            sst->set_cache(block_cache_.get());//相应的读取
             sstables_.push_back(std::move(sst));
         } catch (const std::exception& e) {
             std::cerr << "[LSMTree] Warning: cannot open " << full_path
@@ -401,6 +405,7 @@ void LSMTree::flush_memtable() {
     auto sstable = std::make_unique<SSTable>(
         SSTable::build(path, adapter)
     );
+    sstable->set_cache(block_cache_.get());
 
     // 3. 新 SSTable 插入列表最前面（最新）
     sstables_.insert(sstables_.begin(), std::move(sstable));
@@ -568,6 +573,7 @@ size_t LSMTree::compact() {
             compacted = std::make_unique<SSTable>(
                 SSTable::build(compact_path, merge_iter)
             );
+            compacted->set_cache(block_cache_.get());
         }
     }
 
@@ -577,6 +583,10 @@ size_t LSMTree::compact() {
     //    如果边持有句柄边删，std::remove 会失败并返回非 0（errno=EACCES，
     //    对应 ERROR_SHARING_VIOLATION）；旧代码忽略了返回值，
     //    于是旧文件全部残留在磁盘上，下次打开还会被当成有效 SSTable 加载。
+    // 旧文件即将被删除，先清掉它们在 cache 里的块，避免之后复用路径时
+    // 读到旧数据，也让内存占用及时释放。
+    block_cache_->invalidate_files(old_paths);
+
     sstables_.clear();//这里只是释放内存中的对象，后续还要删除磁盘中的数据
     for (const auto& p : old_paths) {
         if (std::remove(p.c_str()) != 0) {
@@ -630,6 +640,10 @@ LSMTree::Iterator LSMTree::scan(const std::string& start_key) const {
         *memtable_, sstables_, start_key
     );
     return Iterator(std::move(impl));
+}
+
+BlockCache::Stats LSMTree::block_cache_stats() const {
+    return block_cache_->stats();
 }
 
 } // namespace lsm

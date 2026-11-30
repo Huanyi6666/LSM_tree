@@ -4,13 +4,13 @@
         {
             "label": "build sstable test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_sstable.exe",
                 "engine/tests/test_sstable.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/wal.cpp"
             ],
@@ -21,13 +21,13 @@
         {
             "label": "build lsm_tree test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_lsm_tree.exe",
                 "engine/tests/test_lsm_tree.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"
@@ -38,13 +38,13 @@
         {
             "label": "build bloom test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_bloom.exe",
                 "engine/tests/test_bloom.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"
@@ -55,13 +55,13 @@
         {
             "label": "build compaction test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_compaction.exe",
                 "engine/tests/test_compaction.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"
@@ -72,13 +72,13 @@
         {
             "label": "build wal test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_wal.exe",
                 "engine/tests/test_wal.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"
@@ -89,13 +89,13 @@
         {
             "label": "build scan test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_scan.exe",
                 "engine/tests/test_scan.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"
@@ -106,13 +106,30 @@
         {
             "label": "build integrity test",
             "type": "shell",
-            "command": "g++",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
             "args": [
-                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g",
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
                 "-I", "engine/include",
                 "-o", "engine/tests/test_integrity.exe",
                 "engine/tests/test_integrity.cpp",
-                "engine/src/memtable.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
+                "engine/src/sstable.cpp",
+                "engine/src/lsm_tree.cpp",
+                "engine/src/wal.cpp"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "build block cache test",
+            "type": "shell",
+            "command": "D:/Tool/mingw64/bin/g++.exe",
+            "args": [
+                "-std=c++17", "-Wall", "-Wextra", "-O0", "-g", "-static",
+                "-I", "engine/include",
+                "-o", "engine/tests/test_block_cache.exe",
+                "engine/tests/test_block_cache.cpp",
+                "engine/src/memtable.cpp", "engine/src/block_cache.cpp",
                 "engine/src/sstable.cpp",
                 "engine/src/lsm_tree.cpp",
                 "engine/src/wal.cpp"

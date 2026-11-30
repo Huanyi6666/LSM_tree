@@ -53,6 +53,8 @@
 
 namespace lsm {
 
+class BlockCache;
+
 class SSTable {
 public:
     // ---- 构造 ----
@@ -79,6 +81,10 @@ public:
 
     // ---- 查询 ----
     bool get(const std::string& key, std::string& value) const;
+
+    // 绑定一个读侧缓存；nullptr 表示不走缓存。
+    // 由 LSMTree 统一持有 cache，SSTable 只保存非拥有指针。
+    void set_cache(BlockCache* cache) { cache_ = cache; }
 
     // ---- Bloom Filter ----
     bool maybe_contains(const std::string& key) const;
@@ -145,6 +151,9 @@ private:
     bool         has_bloom_ = false;
     uint32_t     bloom_num_hash_ = 0;
     std::vector<uint8_t> bloom_bitmap_;
+
+    // 默认不使用blockcache，使用setcache函数设置cache
+    BlockCache* cache_ = nullptr;
 };
 
 // ============================================================================
